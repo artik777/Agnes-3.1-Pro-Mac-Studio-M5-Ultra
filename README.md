@@ -1,6 +1,8 @@
 # Agnes 3.1 Pro · Mac Studio M5 Ultra
 
-Standalone C++20 / Objective-C++ / Metal 4.0 engine. **Milestone 8 (Wave 9–10): full 56-layer Agnes 3.1 Pro (147B LM + 51.2B N-Gram = 198B total) on Apple M5 Ultra — `4,347 tok/s` WALL / `4,365 tok/s` GPU (`471 ms`, `0.58 ms` N-gram I/O) Warm 2K Prefill (beating Glimmer-30B's `3,926 tok/s`!), `113–125 tok/s` JSON / `101.5 tok/s` Code / `71.1 tok/s` Prose with Adaptive Native DFlash-2, `75–77 tok/s` standalone C=1 (`82–84 tok/s` GPU), OpenAI server, and full upstream BF16 Oracle QuantMark verification (`99.43%` Fidelity / `31/32` Top-1 baseline).** No Python or MLX dependency in `agnes_metal`. Offline packing uses MLX; numerical tests use NumPy and MLX.
+Standalone C++20 / Objective-C++ / Metal 4.0 engine. **Release v1.0 (`E8-N8 RTN-FP16`): full 56-layer Agnes 3.1 Pro (`147B LM + 51.2B N-Gram = 198B total`) on Apple M5 Ultra — `32/32` Top-1 & `99.41%` Fidelity (`KL = 0.0059`) at `135 GiB` RAM (`0` swaps), `4,338 tok/s` WALL / `4,357 tok/s` GPU Warm 2K Prefill (`472 ms`, `0.53 ms` N-Gram I/O), `131 tok/s` JSON / `110–111 tok/s` Code / `74.6 tok/s` Prose with Adaptive Native DFlash-2, `75.5–77.1 tok/s` standalone C=1 (`82–84 tok/s` GPU), and OpenAI-compatible server.**
+
+Pre-packed weights on Hugging Face: **[`artik777/Agnes-3.1-Pro-DERISKED-E8-N8-M5-Ultra`](https://huggingface.co/artik777/Agnes-3.1-Pro-DERISKED-E8-N8-M5-Ultra)** (`204.28 GiB`). No Python or MLX dependency in `agnes_metal`. Offline packing uses MLX; numerical tests use NumPy and MLX.
 
 ## Reproduce the first decoder block
 
