@@ -12,7 +12,7 @@ from tokenizers import Tokenizer
 def main():
     cli = argparse.ArgumentParser()
     cli.add_argument('prompt')
-    cli.add_argument('--weights',type=Path,default=Path('mlx-e8-n8-37995d60'))
+    cli.add_argument('--weights',type=Path,default=Path('mlx-e8-n8-fp16-37995d60'))
     cli.add_argument('--limit',type=int,default=64)
     cli.add_argument('--ctx',type=int,default=4096)
     cli.add_argument('--chat',action='store_true',help='wrap prompt in Agnes ChatML tags')

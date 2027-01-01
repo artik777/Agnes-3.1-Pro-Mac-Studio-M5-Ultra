@@ -183,7 +183,7 @@ def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument('--host', default='127.0.0.1')
     cli.add_argument('--port', type=int, default=18891)
-    cli.add_argument('--weights', type=Path, default=ROOT / 'mlx-e8-n8-37995d60')
+    cli.add_argument('--weights', type=Path, default=ROOT / 'mlx-e8-n8-fp16-37995d60')
     cli.add_argument('--tokenizer', type=Path, default=ROOT / 'build/tokenizer.json')
     cli.add_argument('--model-name', default='Agnes-3.1-Pro-DERISKED-E8-N8')
     cli.add_argument('--ctx', type=int, default=4096)

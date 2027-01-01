@@ -178,7 +178,7 @@ struct Weights {
         size_t aligned = (bytes + 255ull) & ~255ull;
         if (aligned >= (512ull << 20)) {
             // Large expert tensors (>= 512 MiB): exact allocation avoids multi-GiB slab fragmentation!
-            require(totalBytes + aligned <= (196ull << 30), "Safety cap: GPU allocation would exceed 196 GiB (swap protection)");
+            require(totalBytes + aligned <= (175ull << 30), "Safety cap: GPU allocation would exceed 175 GiB");
             Buffer b = [gpu.device newBufferWithLength:aligned options:MTLResourceStorageModeShared];
             require(b != nil, "Cannot allocate expert buffer");
             if (gpu.pipelines.contains("touch_slab")) {
@@ -201,8 +201,8 @@ struct Weights {
         Pool &pool = aligned >= (256ull << 20) ? expertPool : densePool;
         if (!pool.slab || pool.used + aligned > pool.cap) {
             size_t cap = std::max(aligned, pool.chunk);
-            if (totalBytes + cap > (196ull << 30)) cap = aligned;
-            require(totalBytes + cap <= (196ull << 30), "Safety cap: GPU allocation would exceed 196 GiB (swap protection)");
+            if (totalBytes + cap > (175ull << 30)) cap = aligned;
+            require(totalBytes + cap <= (175ull << 30), "Safety cap: GPU allocation would exceed 175 GiB");
             pool.slab = [gpu.device newBufferWithLength:cap options:MTLResourceStorageModeShared];
             require(pool.slab != nil, "Cannot allocate weight slab");
             // Stripe 16 KiB pages across both M5 Ultra dies via 80-core GPU before CPU pread().

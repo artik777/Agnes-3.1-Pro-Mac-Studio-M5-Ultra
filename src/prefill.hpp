@@ -437,7 +437,7 @@ struct PrefillEngine {
             // Wave 9-11: 200 TOPS single-call dynamic_extent RHT-64 PC NAX MoE (M>16) + zero-spill grouped verify (M<=16)!
             auto [wUp, scUp] = weights.q8Refs.at(ep + "gate_up_proj.__pc");
             auto [wDn, scDn] = weights.q8Refs.at(ep + "down_proj.__pc");
-            if (M <= 16u) {
+            if (M <= 8u) {
                 unsigned maxU = M * 10u;
                 // aI8 & aMeta STILL hold x from prepAct(x)! Run pf_pc_expert_up_grp BEFORE prepAct(gate)!
                 dispatch1D(e, "pf_moe_group", 1, 32, {ids, probs, uniqIds, uniqMask, uniqSlots, uniqProbs, numUniq}, &M, 4);
@@ -493,7 +493,7 @@ struct PrefillEngine {
         if (l.expBits[0] == 16u && l.expBits[1] == 16u) {
             Ref wUp = weights.refs.at(ep + "gate_up_proj");
             Ref wDn = weights.refs.at(ep + "down_proj");
-            if (M <= 16u) {
+            if (M <= 8u) {
                 unsigned maxU = M * 10u;
                 dispatch1D(e, "pf_moe_group", 1, 32, {ids, probs, uniqIds, uniqMask, uniqSlots, uniqProbs, numUniq}, &M, 4);
                 gemm(e, l.prefix + "mlp.shared_expert.down_proj.weight", M, 2560, 640, Mpad, gate, moe, q8, true);
@@ -536,7 +536,7 @@ struct PrefillEngine {
         Ref sbUp = weights.refs.at(ep + "gate_up_proj.__sb");
         Ref wDn = weights.refs.at(ep + "down_proj");
         Ref sbDn = weights.refs.at(ep + "down_proj.__sb");
-        if (M <= 16u) {
+        if (M <= 8u) {
             unsigned maxU = M * 10u;
             dispatch1D(e, "pf_moe_group", 1, 32, {ids, probs, uniqIds, uniqMask, uniqSlots, uniqProbs, numUniq}, &M, 4);
             gemm(e, l.prefix + "mlp.shared_expert.down_proj.weight", M, 2560, 640, Mpad, gate, moe, q8, true);
@@ -610,7 +610,7 @@ struct PrefillEngine {
             bool prevDef = false;
             for (size_t li = 0; li < layers.size(); ++li) {
                 const auto &l = *layers[li];
-                bool canDefer = (M > 16u && l.q8Mode == 3 && (l.expBits[0] == 8u || l.expBits[0] == 16u) && (l.expBits[1] == 8u || l.expBits[1] == 16u)
+                bool canDefer = (M > 8u && l.q8Mode == 3 && (l.expBits[0] == 8u || l.expBits[0] == 16u) && (l.expBits[1] == 8u || l.expBits[1] == 16u)
                                  && li + 1 < layers.size() && layers[li + 1]->index != 1 && layers[li + 1]->q8Mode == 3);
                 encodeLayer(e, l, pos0, M, Mpad, tapBuf, nullptr, 0, 0, prevDef, canDefer);
                 prevDef = canDefer;

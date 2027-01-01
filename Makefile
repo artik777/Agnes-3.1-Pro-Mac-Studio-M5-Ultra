@@ -1,6 +1,6 @@
 CXX := clang++
 FLAGS := -std=c++20 -O3 -Wall -Wextra -fobjc-arc -framework Metal -framework Foundation
-WEIGHTS ?= mlx-e8-n8-37995d60
+WEIGHTS ?= mlx-e8-n8-fp16-37995d60
 PYTHON ?= python3
 DEPTH ?= 4
 .PHONY: all check check-stack unit bench bench-stack nax test-sparse
