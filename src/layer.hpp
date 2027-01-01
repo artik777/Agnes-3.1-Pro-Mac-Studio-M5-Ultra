@@ -2,26 +2,34 @@
 #include "metal.hpp"
 
 namespace agnes {
-// Single-stream decode. The workspace survives between command buffers;
-// only history and state carry information across token boundaries.
-struct DeltaLayer {
+// Single-stream decode; all layers update the same four residual streams.
+struct DecoderLayer {
     Metal &gpu;
     Weights &weights;
     std::string prefix;
-    Buffer h = gpu.floats(10240), norm = gpu.floats(10240), low = gpu.floats(320);
+    unsigned index;
+    bool global;
+    Buffer h, norm = gpu.floats(10240), low = gpu.floats(320);
     Buffer mix = gpu.floats(10240), injection = gpu.floats(4), x = gpu.floats(2560);
     Buffer qkv = gpu.floats(10240), z = gpu.floats(6144), a = gpu.floats(48), b = gpu.floats(48);
-    Buffer history = gpu.floats(3*10240), state = gpu.floats(48*128*128);
+    Buffer history = global ? nil : gpu.floats(3*10240), state = global ? nil : gpu.floats(48*128*128);
+    Buffer pleHistory = index==1 ? gpu.floats(9*10240) : nil;
+    Buffer qg = global ? gpu.floats(12288) : nil;
+    Buffer k = global ? gpu.floats(512) : nil, v = global ? gpu.floats(512) : nil;
+    Buffer keys = global ? gpu.floats(2048*512) : nil, values = global ? gpu.floats(2048*512) : nil;
+    Buffer scores = global ? gpu.floats(24*2048) : nil;
     Buffer recurrent = gpu.floats(6144), attention = gpu.floats(2560);
     Buffer logits = gpu.floats(512), ids = gpu.floats(10), probs = gpu.floats(10);
     Buffer gate = gpu.floats(640), up = gpu.floats(640), sharedGate = gpu.floats(1);
     Buffer mid = gpu.floats(10*640), experts = gpu.floats(10*2560), moe = gpu.floats(2560);
 
-    DeltaLayer(Metal &m, Weights &w, const std::string &p) : gpu(m), weights(w), prefix(p) {}
-
-    void reset() {
-        memset(history.contents,0,history.length);
-        memset(state.contents,0,state.length);
+    DecoderLayer(Metal &m, Weights &w, unsigned i, Buffer hidden) : gpu(m), weights(w),
+        prefix("model.language_model.layers."+std::to_string(i)+"."), index(i), global(i%4==3), h(hidden) {
+        if (!global) {
+            memset(history.contents,0,history.length);
+            memset(state.contents,0,state.length);
+        }
+        if (pleHistory) memset(pleHistory.contents,0,pleHistory.length);
     }
     void linear(Encoder e, const std::string &key, Buffer in, Buffer out) {
         unsigned width = unsigned(in.length/4), rows = unsigned(out.length/4);
@@ -36,6 +44,30 @@ struct DeltaLayer {
         linear(e,p+"input_mix_weight_up",low,mix);
         linear(e,p+"block_inject_weight",norm,injection);
         gpu.run(e,"hc_mix",2560/32,{norm,mix,x});
+    }
+    void lexical(Encoder e, Buffer embedding) {
+        auto gain=[&](const char *name){return weights.get(prefix+"ple.norm_"+name+".weight",@[@10240]);};
+        linear(e,"ple.key_proj",embedding,mix);
+        linear(e,"ple.value_proj",embedding,x);
+        gpu.run(e,"hc_norm",4,{mix,gain("key"),norm});
+        gpu.run(e,"hc_norm",4,{h,gain("query"),mix});
+        gpu.run(e,"ple_gate",4,{norm,mix,x,qkv});
+        gpu.run(e,"hc_norm",4,{qkv,gain("conv"),norm});
+        auto taps=weights.get(prefix+"ple.conv1d.weight",@[@10240,@1,@4]);
+        gpu.run(e,"ple_add",10240/32,{h,qkv,norm,taps,pleHistory},nullptr,Param::Position);
+    }
+    void fullAttention(Encoder e) {
+        // At <=2048 tokens all complete 4-token blocks fit the indexer budget.
+        linear(e,"self_attn.q_proj",x,qg);
+        linear(e,"self_attn.k_proj",x,k);
+        linear(e,"self_attn.v_proj",x,v);
+        auto qw=weights.get(prefix+"self_attn.q_norm.weight",@[@256]);
+        auto kw=weights.get(prefix+"self_attn.k_norm.weight",@[@256]);
+        gpu.run(e,"global_qk",26,{qg,k,v,qw,kw,keys,values},nullptr,Param::Position);
+        gpu.run(e,"global_scores",24,{qg,keys,scores},nullptr,Param::ScoreCount);
+        gpu.run(e,"global_softmax",24,{scores},nullptr,Param::Count);
+        gpu.run(e,"global_value",6144/32,{scores,values,qg,recurrent},nullptr,Param::Count);
+        linear(e,"self_attn.o_proj",recurrent,attention);
     }
     void delta(Encoder e) {
         const std::string p = "linear_attn.";
@@ -80,9 +112,25 @@ struct DeltaLayer {
         linear(e,"mlp.shared_expert.down_proj",gate,moe);
         gpu.run(e,"combine",2560/32,{experts,probs,sharedGate,moe});
     }
-    void encode(Encoder e) {
+    void finish(Encoder e, Buffer output) {
+        auto p="model.language_model.hyper_connection_mixer."s;
+        auto gain=weights.get(p+"hc_norm.weight",@[@10240]);
+        auto down=weights.get(p+"input_mix_weight_down.weight",@[@320,@10240]);
+        auto upW=weights.get(p+"input_mix_weight_up.weight",@[@10240,@320]);
+        auto head=weights.get("lm_head.weight",@[@248320,@2560]);
+        unsigned hc=10240, rank=320, width=2560;
+        gpu.run(e,"hc_norm",4,{h,gain,norm});
+        gpu.run(e,"linear",320,{down,norm,low},&hc);
+        gpu.run(e,"hc_act",320/32,{low});
+        gpu.run(e,"linear",10240,{upW,low,mix},&rank);
+        gpu.run(e,"hc_mix",2560/32,{norm,mix,x});
+        gpu.run(e,"linear",248320,{head,x,output},&width);
+    }
+    void encode(Encoder e, Buffer embedding) {
+        if (index==1) lexical(e,embedding);
         hyper(e,"attn_hyper_connection.");
-        delta(e);
+        if (global) fullAttention(e);
+        else delta(e);
         gpu.run(e,"inject",10240/32,{h,attention,injection});
         hyper(e,"mlp_hyper_connection.");
         feedForward(e);

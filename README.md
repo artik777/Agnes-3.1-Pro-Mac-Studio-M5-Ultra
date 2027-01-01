@@ -1,6 +1,6 @@
 # Agnes 3.1 Pro · Mac Studio M5 Ultra
 
-Standalone C++20 / Objective-C++ / Metal 4.0 engine in development. **Milestone 1: a stateful layer-0 decode path, not yet a text generator.** No Python or MLX dependency in `agnes_metal`. Offline packing uses MLX; the numerical test uses NumPy and MLX.
+Standalone C++20 / Objective-C++ / Metal 4.0 engine in development. **Milestone 2: the first 24 decoder layers checked against NumPy.** The 56-layer text path, final mixer, logit export and greedy token loop are wired but not yet validated end-to-end. No Python or MLX dependency in `agnes_metal`. Offline packing uses MLX; the numerical tests use NumPy and MLX.
 
 ## Reproduce the first decoder block
 
@@ -12,13 +12,28 @@ python3 pack.py                # size estimate; no downloads
 python3 pack.py --build --layer-zero  # only shards 34, 35, 36
 make -j8
 make check                     # six sequential IDs, including repeated token 42
-make bench                     # 100 warm layer-0 steps; GPU time only
+make bench                     # 100 warm layer-0 steps; GPU and wall time
 make nax                       # Metal 4 INT8 gate/up microbench, E8 archive
 ```
 
-`shaders/decode.metal` implements four-stream hyper-connections, BF16 projections, four-tap causal convolution, recurrent gated delta attention (16 Q/K heads, 48 value heads, FP32 state), top-10 of 512 routing, packed affine Q8 (optional Q6) SwiGLU experts, and gated shared expert. Each step reads a real token embedding. The two persistent buffers are the convolution history and transposed `[48,V,K]` recurrent state. Only the ten selected routed experts are evaluated. There is no full-size BF16 expert expansion at runtime.
+`shaders/decode.metal` implements four-stream hyper-connections, BF16 projections, four-tap causal convolution, recurrent gated delta attention (16 Q/K heads, 48 value heads, FP32 state), top-10 of 512 routing, packed affine Q8 (optional Q6) SwiGLU experts, and gated shared expert. Each step reads a real token embedding. Each delta layer keeps convolution history and transposed `[48,V,K]` recurrent state. Only the ten selected routed experts are evaluated. There is no full-size BF16 expert expansion at runtime.
 
 `tests/compare.py` checks attention output, ordered router IDs, normalized probabilities, MoE output and final residual against a separate FP32 calculation with the **same quantized weights**. M5 Ultra E8 run: 6/6 exact ordered routing matches, maximum final residual relative L2 5.33e-7. This checks implementation parity, not quality against original BF16 or end-to-end throughput.
+
+## Multi-layer text decode
+
+```sh
+make unit
+make check-stack DEPTH=4     # E8 prefix, needs shards 1–43
+make check-stack DEPTH=24    # needs 1–83
+make bench-stack DEPTH=4
+```
+
+The loader follows the original index, including layers 24–31 stored in shards 132–139. N-gram embeddings are file-backed: the CPU reads 16 selected rows (2880 packed bytes/token) instead of copying the entire table to Metal. Layer 1 uses the PLE gate and a nine-position ring for dilated convolution. Every fourth layer runs gated global attention with 24 query heads, 2 KV heads, partial YaRN RoPE and an FP32 KV cache. The text path rejects inputs beyond 2048 steps: up to this limit every visible block fits the sparse indexer's budget. This is not a long-context benchmark.
+
+`tests/stack.py` uses a separate NumPy calculation with mapped E8 tensors and includes an EOS boundary and ring wrap. On 12 consecutive IDs × 24 layers, all 192 N-gram indices and 2880 ordered expert choices matched; maximum relative L2 of the final hidden state was 9.94e-7. Hidden vectors were bit-identical after A/B/A/B resets. This verifies consistency with the same packed weights, not with the upstream BF16 model.
+
+Warm prefix measurements (M5 Ultra, 100 steps cycling `248044 42 100 101`, no LM head): vectorized BF16 matvecs, four SIMD groups per eligible threadgroup and cached dispatch bindings reduced four-layer GPU time from 4.21 to 2.25 ms/step (wall 4.50 to 2.44 ms). At 24 layers the measured time was 12.21 ms GPU / 12.60 ms wall. These timings must not be reported as model tokens/s.
 
 ## E8-N8 weights
 
@@ -42,6 +57,18 @@ No Hessian calibration, GPTQ or RHT. Packed keys contain U32 words and sibling `
 
 `--expert-bits 6` selects the smaller experimental archive (171.47 GiB) in a separate directory. For that archive run `make check WEIGHTS=mlx-e6-n8-37995d60`. The default is 8 bits.
 
+### Optional E8-N8 LS2 quality trial
+
+`--refine` writes a **separate** `mlx-e8-n8-ls2-37995d60` archive. It starts from the original BF16 data, packs affine E8 G64 with FP16 metadata, then tries two least-squares updates per group. Only accept lower group MSE after rounding the coefficients and reassigning codes. This does not guarantee lower downstream KL. Unchanged packed files are hard-linked from the baseline when available; keep both archives immutable. No extra inference kernels or weight bytes. `--local` disallows network fallback and never removes originals.
+
+```sh
+# Baseline shard 34 and original BF16 shards 35/36 in build/raw are required here.
+python3 pack.py --build --refine --local build/raw --layer-zero
+python3 tests/compare.py mlx-e8-n8-ls2-37995d60 build/raw
+```
+
+Layer 0, six development tokens: routed branch mean relative L2 vs original BF16 matrices **0.5195%** (maximum 0.6349%) vs 0.7172% for baseline E8 G64. Quantization alone for both matrices took 1.44 s; 4.26 s including local file verification, packing and saving. Not the time to convert 56 layers. The full baseline build has not been replaced by this trial.
+
 ## INT8 NAX measurements (isolated expert, not end-to-end)
 
 `make nax` uses real L0 expert 0 gate/up weights, deterministic synthetic inputs and a zero row. K=2560, N=1280, M rows **assigned to this one expert**, not prompt length. Each tile variant is checked at 96 output positions against scalar code. GPU time is the median of seven groups of dispatches; two operations per MAC. Representative M5 Ultra results:
@@ -58,13 +85,17 @@ To assess quantization separately, pass a directory containing **original** BF16
 
 ## Quality target — not a measured model score
 
-The Glimmer-style target is **mean forward KL ≤ 0.00038 nats and 32/32 Top-1**, equivalent to at least 99.962% on `100*exp(-mean KL)` before rounding (99.96% displayed). This measures next-token distribution agreement, not task accuracy. `tests/heldout.json` is a new fixed set of 32 raw continuations across 10 domains, not Glimmer's original prompts. Do not tune against these; use separate calibration data. Use the same DERISKED revision, reset state per prompt, and compare the last valid position before sampling or truncation. No chat prefix or special tokens. The full model and BF16 logit exporters are not implemented yet.
+The Glimmer-style target is **mean forward KL ≤ 0.00038 nats and 32/32 Top-1**, equivalent to at least 99.962% on `100*exp(-mean KL)` before rounding (99.96% displayed). This measures next-token distribution agreement, not task accuracy. `tests/heldout.json` is a new fixed set of 32 raw continuations across 10 domains, not Glimmer's original prompts. Do not tune against these; use separate calibration data. Use the same DERISKED revision, reset state per prompt, and compare the last valid position before sampling or truncation. No chat prefix or special tokens. The candidate exporter uses one model load and resets caches between prompts. A matching independent BF16 oracle dump is still needed.
 
 ```sh
 hf download Blackfrost-Research/Agnes-3.1-Pro-DERISKED tokenizer.json --revision 37995d60ea48f31300f43421542dd8cf62be0f58 --local-dir build
 # Requires tokenizers (tested 0.22.2). -1 is right padding, never feed it to the model.
 python3 tests/fidelity.py --export build/heldout.npy
 python3 -m unittest discover -s tests -p 'test_*.py'
+# After the full archive exists (experimental):
+python3 tests/smoke.py mlx-e8-n8-37995d60
+python3 complete.py --limit 16 'The capital of France is'
+python3 tests/export.py mlx-e8-n8-37995d60 --output build/e8.npz
 # Once both real dumps exist:
 python3 tests/fidelity.py build/bf16.npz build/e8.npz
 ```
@@ -75,4 +106,4 @@ NPZ fields: `revision` (scalar string), `variant` (`BF16` for the reference, oth
 
 ## Remaining work
 
-Next: PLE/N-gram row lookup at layer 1 (zero-based), global attention with RoPE and sparse indexing, the full layer stack, final mixer and vocabulary head. Then tokenizer, prefill, end-to-end parity and BF16 quality evaluation before optimizing throughput. No full model speed, quality or context-length claims yet.
+Validate all 56 layers, vocabulary head and actual completions. `complete.py` is raw completion, not a chat template. `eval` accepts one whitespace-separated ID sequence per line on stdin and returns one binary FP32 logit vector per sequence. `generate LIMIT ID...` emits greedy IDs until the limit or EOS. Prefill currently steps through each token; batched prefill, sparse selection beyond 2048 tokens and vision are not implemented. No full model speed or fidelity claim yet.

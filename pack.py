@@ -8,6 +8,7 @@ from pathlib import Path
 import shutil
 from huggingface_hub import hf_hub_download, whoami
 from time import perf_counter
+from refine import refine
 
 import mlx.core as mx
 
@@ -16,6 +17,7 @@ REV = '37995d60ea48f31300f43421542dd8cf62be0f58'
 REPO = 'Blackfrost-Research/Agnes-3.1-Pro-DERISKED'
 URL = f'https://huggingface.co/{REPO}/resolve/{REV}/'
 EXPERT_BITS = 8
+REFINED = False
 OUT = ROOT / ('mlx-e8-n8-' + REV[:8])
 
 
@@ -37,7 +39,10 @@ def pack(weights):
         bits, group = spec
         if x.dtype != mx.bfloat16 or x.shape[-1] % group:
             raise ValueError((key, x.shape, x.dtype))
-        q, s, b = mx.quantize(x, bits=bits, group_size=group, mode='affine')
+        if REFINED and '.mlp.experts.' in key:
+            q,s,b = refine(x)
+        else:
+            q, s, b = mx.quantize(x, bits=bits, group_size=group, mode='affine')
         result.update({key: q, key+'.scales': s, key+'.biases': b})
     return result
 
@@ -55,9 +60,10 @@ def validate(path, keys):
         bits, group = policy(k)
         shape = (2500012,160) if '.ngram_embedding.' in k else (
             (512,1280,2560) if k.endswith('gate_up_proj') else (512,2560,640))
+        meta = mx.float16 if REFINED and '.mlp.experts.' in k else mx.bfloat16
         for suffix, width, dtype in [('', shape[-1]*bits//32, mx.uint32),
-                                     ('.scales', shape[-1]//group, mx.bfloat16),
-                                     ('.biases', shape[-1]//group, mx.bfloat16)]:
+                                     ('.scales', shape[-1]//group, meta),
+                                     ('.biases', shape[-1]//group, meta)]:
             name = k+suffix
             expected.add(name)
             if data[name].shape != (*shape[:-1], width) or data[name].dtype != dtype:
@@ -87,7 +93,7 @@ def convert(src, keys, dest, elapsed):
     data = pack(weights)
     mx.eval(data)
     quant = perf_counter()-start
-    stage = src.with_name('packed.safetensors')
+    stage = dest.with_name('.packed.safetensors')
     mx.save_safetensors(str(stage), data)
     if validate(stage, keys) != schema(data):
         raise ValueError('output schema: '+src.name)
@@ -96,11 +102,22 @@ def convert(src, keys, dest, elapsed):
           f'quant+save+verify={perf_counter()-start:.2f}s bytes={dest.stat().st_size}', flush=True)
 
 
-def build(files, hashes, jobs):
+def build(files, hashes, jobs, local):
     pending = []
     for name, keys in files.items():
         if (OUT/name).exists():
             validate(OUT/name, keys)
+        elif REFINED and not any('.mlp.experts.' in k for k in keys) and (baseline := ROOT/f'mlx-e8-n8-{REV[:8]}'/name).exists():
+            validate(baseline,keys)
+            (OUT/name).hardlink_to(baseline)
+        elif local is not None:
+            src = local/name
+            start = perf_counter()
+            with src.open('rb') as f:
+                if hashlib.file_digest(f,'sha256').hexdigest()!=hashes[name]:
+                    raise ValueError('Local BF16 SHA256 mismatch: '+name)
+            convert(src,keys,OUT/name,perf_counter()-start)
+            mx.clear_cache()
         else:
             pending.append(name)
     if not pending:
@@ -131,15 +148,21 @@ def build(files, hashes, jobs):
 
 
 def main():
-    global EXPERT_BITS, OUT
+    global EXPERT_BITS, OUT, REFINED
     parser = argparse.ArgumentParser()
     parser.add_argument('--expert-bits', type=int, choices=(6,8), default=8)
     parser.add_argument('--build', action='store_true')
+    parser.add_argument('--refine',action='store_true',help='E8 FP16 metadata with two local least-squares updates')
+    parser.add_argument('--local',type=Path,help='read verified BF16 files from here, no downloads or source removal')
     parser.add_argument('--layer-zero', action='store_true', help='only pack shards needed by decoder layer 0')
     parser.add_argument('--jobs', type=int, choices=range(1,9), default=8)
     args = parser.parse_args()
     EXPERT_BITS = args.expert_bits
-    OUT = ROOT / f'mlx-e{EXPERT_BITS}-n8-{REV[:8]}'
+    REFINED = args.refine
+    if REFINED and EXPERT_BITS!=8:
+        parser.error('--refine requires 8-bit experts')
+    tag = 'ls2-' if REFINED else ''
+    OUT = ROOT / f'mlx-e{EXPERT_BITS}-n8-{tag}{REV[:8]}'
     index = json.loads((ROOT/'model.safetensors.index.json').read_text())
     weights = index['weight_map']
     specs = {k: policy(k) for k in weights if policy(k)}
@@ -147,7 +170,8 @@ def main():
     ngram = 128*2500012*160
     size = index['metadata']['total_size'] - experts*(2-EXPERT_BITS/8-4/64) - ngram*(2-1-4/32)
     names = sorted(set(weights.values()))
-    print(f'E{EXPERT_BITS}-N8: {len(names)} shards, {len(specs)} quantized tensors, estimated {size/2**30:.2f} GiB', flush=True)
+    label = f'E{EXPERT_BITS}-N8' + (' LS2' if REFINED else '')
+    print(f'{label}: {len(names)} shards, {len(specs)} quantized tensors, estimated {size/2**30:.2f} GiB', flush=True)
     if not args.build:
         return
     hashes = {p.removeprefix('./'): h for h,p in (line.split(maxsplit=1) for line in (ROOT/'SHA256SUMS').read_text().splitlines() if line.strip())}
@@ -157,9 +181,10 @@ def main():
     OUT.mkdir(exist_ok=True)
     with (OUT/'.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        build(files, hashes, args.jobs)
+        build(files, hashes, args.jobs, args.local)
         if not args.layer_zero:
-            manifest = dict(revision=REV, mode='affine', bits_group=specs, original_weight_map=weights)
+            manifest = dict(revision=REV, mode='affine', expert_recipe='ls2-f16' if REFINED else 'rtn-bf16',
+                            bits_group=specs, original_weight_map=weights)
             tmp = OUT/'archive.tmp'
             tmp.write_text(json.dumps(manifest, indent=2))
             tmp.replace(OUT/'archive.json')

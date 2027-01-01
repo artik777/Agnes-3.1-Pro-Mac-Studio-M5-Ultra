@@ -63,7 +63,7 @@ def sweep(raw):
         scales = np.maximum(np.max(np.abs(rows),axis=1,keepdims=True)/127,1e-20)
         return (np.clip(np.rint(rows/scales),-127,127)*scales).reshape(t.shape)
 
-    modes = [(16,0,'fp32'),(6,64,'fp32'),(6,32,'fp32'),(8,64,'fp32'),(8,32,'fp32'),
+    modes = [(16,0,'fp32'),(0,0,'archive'),(6,64,'fp32'),(6,32,'fp32'),(8,64,'fp32'),(8,32,'fp32'),
              (8,64,'fp16-meta'),(8,32,'fp16-meta'),(8,64,'affine8'),(8,64,'row8')]
     for bits,group,mode in modes:
         t = perf_counter()
@@ -73,10 +73,12 @@ def sweep(raw):
             mx.eval(packed)
         elapsed = perf_counter()-t
         def activate(x):
-            if mode in ('fp32','fp16-meta'):
+            if mode in ('fp32','fp16-meta','archive'):
                 return x
             return symmetric(x,64 if mode=='affine8' else x.size)
         def get(j,idx):
+            if mode=='archive':
+                return expert(('gate_up_proj','down_proj')[j],idx)
             if not group:
                 return np.asarray(matrices[j][idx].astype(mx.float32))
             q,s,b = packed[j]
@@ -91,11 +93,12 @@ def sweep(raw):
                 y += p*(get(1,int(i)) @ activate(silu(g)*u))
             ys.append(y)
         ys = np.stack(ys)
-        if not group:
+        if bits==16:
             baseline = ys
             continue
         drift = np.linalg.norm(ys-baseline,axis=1)/np.linalg.norm(baseline,axis=1)
-        print(f'E{bits} G{group} {mode}: L0 weight pack only {elapsed:.3f}s, routed relL2 mean={drift.mean():.4%} max={drift.max():.4%}')
+        label = str(base) if mode=='archive' else f'E{bits} G{group} {mode}: L0 weight pack only {elapsed:.3f}s'
+        print(f'{label}, routed relL2 mean={drift.mean():.4%} max={drift.max():.4%}')
 
 
 history = np.zeros((10240,4),np.float32)
