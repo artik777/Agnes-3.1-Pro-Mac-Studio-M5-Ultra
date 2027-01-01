@@ -110,7 +110,7 @@ struct Decoder {
         size_t j=0;
         while (j<ids.size()) {
             size_t rem=ids.size()-j;
-            if (prefiller && (drafter || rem>=4) && pos<2051) {
+            if (prefiller && (drafter || rem>=4) && pos<2051 && !getenv("AGNES_NO_PREFILL")) {
                 unsigned chunk=unsigned(std::min<size_t>({rem, PrefillEngine::MaxM, 2051u-pos}));
                 bool last=(j+chunk==ids.size());
                 size_t hs=0, he=0;

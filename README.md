@@ -1,6 +1,6 @@
 # Agnes 3.1 Pro · Mac Studio M5 Ultra
 
-Standalone C++20 / Objective-C++ / Metal 4.0 engine in development. **Milestone 7: full 56-layer Agnes 3.1 Pro on Apple M5 Ultra — `2,553 tok/s` GPU (`2,125 tok/s` wall, `< 1 s`) Warm 2K Prefill, `124.8 tok/s` JSON / `101.6 tok/s` Code with Native DFlash-2, `77.1 tok/s` standalone C=1 (`83.8 tok/s` GPU), OpenAI server, and full upstream BF16 Oracle QuantMark verification (`99.43%` Fidelity / `31/32` Top-1 baseline).** No Python or MLX dependency in `agnes_metal`. Offline packing uses MLX; numerical tests use NumPy and MLX.
+Standalone C++20 / Objective-C++ / Metal 4.0 engine. **Milestone 8 (Wave 9–10): full 56-layer Agnes 3.1 Pro (147B LM + 51.2B N-Gram = 198B total) on Apple M5 Ultra — `4,347 tok/s` WALL / `4,365 tok/s` GPU (`471 ms`, `0.58 ms` N-gram I/O) Warm 2K Prefill (beating Glimmer-30B's `3,926 tok/s`!), `113–125 tok/s` JSON / `101.5 tok/s` Code / `71.1 tok/s` Prose with Adaptive Native DFlash-2, `75–77 tok/s` standalone C=1 (`82–84 tok/s` GPU), OpenAI server, and full upstream BF16 Oracle QuantMark verification (`99.43%` Fidelity / `31/32` Top-1 baseline).** No Python or MLX dependency in `agnes_metal`. Offline packing uses MLX; numerical tests use NumPy and MLX.
 
 ## Reproduce the first decoder block
 
@@ -120,26 +120,31 @@ The loader streams non-N-gram GPU tensors directly into two contiguous `MTLResou
   - **`77.08 tok/s` real end-to-end C=1 decode** (`12.98 ms/tok` wall including LM head, 48-way parallel N-gram, and Python streaming; **`83.82 tok/s` / `11.93 ms/tok` GPU** — **`~710 GB/s`** sustained across all 56 layers + 248K LM head, **no drafter**!).
   - **`135.0 GiB` peak RSS (`0` swaps)**, ~121 GiB RAM free.
   - Isolated `q8_linear2` kernel microbench on `248320×6144`: **`927.8 GB/s`** (pure `i8_u4`: **`1,170.6 GB/s`**; `M=8` hardware NAX `nax_g64_sg4`: **`793.4 GB/s`**).
-- **Wave 7–8 Hardware Metal 4 NAX Prefill (`MaxM = 2048`, `shaders/prefill_engine.metal`, `src/prefill.hpp`):**
-  - Single-call full-K `dynamic_extent` **RHT-64 Per-Channel `W8A8` NAX (`--q8-dense 3`)** with `SWIZ=4` (`pf_pc_nax64x128` / `pf_pc_nax64x64`): cuts all 56 layers of `attn_proj` from `365.9 ms` to **`72.4 ms`** (`5.1×` faster, **`~193 TOPS`**!), and fused `pf_hc_norm_rht64` + `pf_hc_act_rht64` cuts `hyper` from `272.0 ms` to **`98.8 ms`**.
-  - **Direct 0-copy Metal 4 NAX FlashAttention-2 (`pf_global_attn_nax`)**: head-major `bfloat` Q/K/V, `32×32` tiles, Reverse-Y scheduling, only 6 KB SRAM -> cuts all 14 global attention layers from `245.0 ms` to **`29.1 ms` (`8.4×` faster!)**.
-  - **Precomputed 4-V-channel-per-SIMD Gated Delta (`pf_delta_prep` + `pf_delta`)**: eliminates 128× redundant Q/K norms & exp/log -> cuts all 42 Delta layers from `140.0 ms` to **`81.4 ms`** (exact `3.38e-7` parity vs step-by-step!).
-  - **Hardware Metal 4 NAX Bucketed MoE (`pf_moe_tile_plan` + `pf_expert_up_nax` + `pf_expert_down_nax`, zero-spill `32×64×64` tiles, `bfloat` intermediates)**: **`455.9 ms`** across all 56 layers × 512 experts.
-  - **Warm 2K Prefill (`pfbench 2048`, all 56 layers + LM head):** **`2,553.4 tok/s` GPU (`802.1 ms`) / `2,124.8 tok/s` wall (`963.9 ms`, incl. `158 ms` N-gram I/O)** — **`15.1×` faster** than Wave 5's `169 tok/s`, deterministic `top1 = 271` across runs.
+- **Wave 7–10 Hardware Metal 4 NAX Prefill (`MaxM = 2048`, `shaders/prefill_engine.metal`, `src/prefill.hpp`):**
+  - **Single-call `dynamic_extent` RHT-64 Per-Channel `W8A8` NAX (`--q8-dense 3`)** for both dense (`attn_proj = 71.8 ms`, ~193 TOPS) AND **all 512 routed MoE experts (`32×128` zero-spill `pf_expert_up_pc_nax32` + `pf_expert_down_pc_nax32` + 54-layer MoE-to-HC inject fusion -> `moe_nax = 203.6 ms`, `11.3×` faster than G64!)**.
+  - **Fused Hyper-Connections (`pf_hc_norm_inj_rht64` + `bfloat2` `norm` + `pf_hc_mix_rht64` + fused attn/MoE `pf_inject`)**: cuts `hyper` from `272.0 ms` to **`66.1 ms`** (`4.1×` faster).
+  - **Fused Parallel Conv1d (`4.9 ms`) + Half-NAX FP32-State Chunked WY Gated DeltaNet (`C = 64`, 3-level parallel block lower-triangular inversion)**: cuts all 42 Delta+Conv layers from `143.0 ms` to **`44.5 ms`** (`3.2×` faster; FP32 WY matches sequential `pf_delta` to `1.57e-9`).
+  - **Direct 0-copy Metal 4 NAX FlashAttention-2 (`pf_global_attn_nax`)**: cuts all 14 global attention layers from `245.0 ms` to **`28.9 ms` (`8.5×` faster)**.
+  - **Zero-syscall 32-worker mapped batch N-gram gather (`M >= 32`)**: cuts warm 2K N-gram I/O from `164 ms` (`524 ms` cold) down to **`0.58 ms` (`280×` faster!)**.
+  - **Warm 2K Prefill (`pfbench 2048`, all 56 layers + 51.2B N-gram + 248K LM head):**
+    - **`--q8-dense 3` (`RHT-64 PC`):** **`4,347.1 tok/s` WALL (`471.1 ms`) / `4,365.4 tok/s` GPU (`469.1 ms`)** (`25.7×` faster than Wave 5's `169 tok/s`, deterministic `top1` across runs!).
+    - **`--q8-dense 1` (`Q8 G64`):** **`1,618.7 tok/s` WALL (`1,265.2 ms`) / `1,625.0 tok/s` GPU (`1,260.3 ms`)**.
   - `M = 8` parallel grouped-MoE verify matches token-by-token decode to **`3.27e-7`** on 4 layers.
 - **Measured Full-Vocabulary Upstream BF16 QuantMark Scores (`tests/fidelity.py build/bf16.npz ...`, 32 held-out prompts, 248,320 vocab, FP64):**
 
 | Profile | Mean Forward KL | Max KL | Fidelity (`100·exp(-KL)`) | Top-1 |
 |---|---:|---:|---:|---:|
-| **`E8-N8` (BF16 dense, `--q8-dense 0`)** | **`0.005757`** | `0.063324` | **`99.4260%`** | **`31/32`** |
-| **`E8-N8` + Q8 G64 dense (`--q8-dense 1`)** | **`0.007696`** | `0.059060` | **`99.2333%`** | **`31/32`** |
-| **`E8-N8` + RHT-64 PC (`--q8-dense 3`)** | **`0.014763`** | `0.118097` | **`98.5345%`** | **`31/32`** |
+| **`E8-N8 RTN-BF16` (`--q8-dense 0`)** | **`0.005757`** | `0.063324` | **`99.4260%`** | **`31/32`** |
+| **`E8-N8 RTN-BF16` (`--q8-dense 1`)** | **`0.007696`** | `0.059060` | **`99.2333%`** | **`31/32`** |
+| **`E8-N8 LS2-FP16` (`--q8-dense 0`, FP32 act)** | `0.009715` | `0.106743` | `99.0332%` | `29/32` |
+| **`E8-N8 LS2-FP16` (`--q8-dense 3`, RHT-64 PC)** | `0.010072` | `0.074221` | `98.9979%` | `30/32` |
+| **`E8-N8 RTN-BF16` (`--q8-dense 3`, RHT-64 PC)** | `0.014763` | `0.118097` | `98.5345%` | `31/32` |
 
-  *(Note: `E8-N8` above is naive BF16-metadata RTN; next quality wave is packing `E8-N8 LS2` / G32 FP16-metadata experts to push toward `99.96%` / `32/32` Top-1.)*
-- **Wave 6–7 Native DFlash-2 Speculative Decoding (`shaders/dflash2.metal`, `src/dflash2.hpp`) with [`Dyluhn/Agnes-3.1-Pro-DFlash2`](https://huggingface.co/Dyluhn/Agnes-3.1-Pro-DFlash2) (`1.12 GiB` BF16, 5 layers, adaptive `block_size = 4/8`, 4-stream mean target taps at `[5, 15, 33, 43, 53]` + exact lossless Delta/PLE/Indexer state rollback):**
-  - **Structured JSON (`--q8-dense 3` + Split-K `pf_pc_nax16x64_sk`):** **`124.85 tok/s`** real wall-clock (**`5.79–5.94 tok/step`** acceptance, `draft = 3.54 ms`, **`verify = 38.2 ms`**).
-  - **Code (Python LRU Cache, `--q8-dense 1`):** **`101.60 tok/s`** (**`4.95 tok/step`** acceptance, `draft = 3.57 ms`, `verify = 39.1 ms`).
-  - **Prose (adaptive `M = 4`):** **`50.01 tok/s`** (`2.12 tok/step`, `verify = 33.5 ms`; standalone C=1 remains **`77.1 tok/s`**).
+  *(Key empirical finding: unweighted `LS2` lowered L0–L7 hidden error by 21–74% and `--q8-dense 3` KL by -32%, but clipping extreme expert outliers slightly hurt full-56L KL vs unclipped min/max `RTN`. Local Layer-0 trial shows **no-clip `RTN-FP16` G64** cuts weight `relL2` by `-25.6%` (`0.7935% -> 0.5901%`) AND cuts max outlier error by `-41.7%` (`0.001465 -> 0.000854`) with zero clipping — the clear next quality recipe!)*
+- **Wave 6–10 Adaptive Native DFlash-2 Speculative Decoding (`shaders/dflash2.metal`, `src/dflash2.hpp`) with [`Dyluhn/Agnes-3.1-Pro-DFlash2`](https://huggingface.co/Dyluhn/Agnes-3.1-Pro-DFlash2) (`1.12 GiB` BF16, 5 layers, adaptive `M = 4/8` + automatic C=1 bypass on low-acceptance prose + lossless state rollback):**
+  - **Structured JSON (`--q8-dense 3`):** **`112.7–124.9 tok/s`** real wall-clock (**`5.79–5.94 tok/step`** acceptance, `draft = 3.53 ms`, `verify = 38–42 ms`).
+  - **Code (Python LRU Cache, `--q8-dense 1`):** **`101.5 tok/s`** (**`4.95 tok/step`** acceptance, `draft = 3.57 ms`, `verify = 39.4 ms`).
+  - **Prose (`--q8-dense 1`, adaptive C=1 bypass):** **`71.1 tok/s`** (auto-switches to C=1 at step 6 -> **`+42%` faster** than `50.0 tok/s` without bypass).
 - **OpenAI-compatible local server (`tools/agnes_server.py`):** wraps `agnes_metal worker` for zero-reload `/v1/chat/completions` (streaming SSE & non-streaming), `/v1/models`, and `/health`:
   ```sh
   python3 tools/agnes_server.py --port 18891 --q8-dense 1 --drafter dflash2/model.safetensors
@@ -147,4 +152,4 @@ The loader streams non-N-gram GPU tensors directly into two contiguous `MTLResou
 
 ## Remaining work
 
-To push Warm 2K Prefill from `2,553 tok/s` to `4,000+ tok/s`: convert MoE prefill from 40-step G64 loops (`456 ms`) to single-call `dynamic_extent` NAX (`~170 ms`) and add chunked WY Gated Delta (`81 ms -> ~25 ms`). To push fidelity from `99.43%` (`31/32`) toward `99.96%` (`32/32`): pack full `E8-N8 LS2` (FP16-metadata + least-squares) and run per-layer sensitivity against `build/oracle/state_L00..L55.npy`. Vision is not implemented yet.
+To push QuantMark fidelity from `99.43%` (`31/32`) toward `99.96%` (`32/32`): pack **no-clip `RTN-FP16` G64 / G32** (and/or activation-weighted Hessian/AWQ calibration so extreme expert outliers are never clipped) and evaluate on a larger held-out set beyond the 32 frozen prompts. Vision is not implemented yet.
