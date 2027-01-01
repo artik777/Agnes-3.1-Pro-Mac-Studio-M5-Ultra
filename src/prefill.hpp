@@ -1,12 +1,13 @@
 #pragma once
 #include "layer.hpp"
 #include "ngram.hpp"
+#include <functional>
 #include <memory>
 #include <vector>
 
 namespace agnes {
 struct VerifyState {
-    struct DeltaSave { Buffer stateSnap, histSnap, qkv, a, b; };
+    struct DeltaSave { Buffer stateSnap, histSnap, qkv, prepared, a, b; };
     struct GlobalSave { Buffer idxRawSnap, idxQk; };
     std::vector<DeltaSave> delta;
     std::vector<GlobalSave> global;
@@ -136,6 +137,7 @@ struct PrefillEngine {
                     barrier(e);
                     uint32_t ns[2] = {M * N, sk};
                     dispatch1D(e, "pf_sk_reduce", (M*N+255u)/256u, 256, {skPart, out}, ns, 8);
+                    barrier(e);
                 } else {
                     [e setComputePipelineState:gpu.pipelines.at("pf_pc_nax16x64")];
                     [e setBuffer:aI8 offset:0 atIndex:0]; [e setBuffer:q.buf offset:q.off atIndex:1];
@@ -179,6 +181,7 @@ struct PrefillEngine {
                 barrier(e);
                 uint32_t ns[2] = {M * N, sk};
                 dispatch1D(e, "pf_sk_reduce", (M*N+255u)/256u, 256, {skPart, out}, ns, 8);
+                barrier(e);
             } else if (M >= 64u) {
                 [e setComputePipelineState:gpu.pipelines.at("pf_w8a8_nax64")];
                 [e setBuffer:aI8 offset:0 atIndex:0];
@@ -266,7 +269,6 @@ struct PrefillEngine {
         }
         dispatch1D(e, "pf_hc_norm", 4u * M, 256, {h, nw, norm});
         barrier(e);
-        // When M <= 8 and q8 == 1, input_mix_weight_down (N=320) uses pf_q8_gemm_exact8_sk reading FP32 norm directly!
         if (!(q8 == 1 && M <= 8u)) prepAct(e, norm, M, 10240, Mpad, q8, q8==0);
         gemm(e, l.prefix + p + "block_inject_weight.weight", M, 4, 10240, Mpad, norm, inj, 0);
         gemm(e, l.prefix + p + "input_mix_weight_down.weight", M, 320, 10240, Mpad, norm, low, q8, true);
@@ -415,11 +417,12 @@ struct PrefillEngine {
                 [e dispatchThreadgroups:MTLSizeMake(8u, 48u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 barrier(e);
             } else {
-                dispatch1D(e, "pf_conv", (10240u+255u)/256u, 256, {qkvOut, qkv, l.history, taps}, &M, 4);
+                Buffer prepared = vs ? vs->delta[deltaIdx].prepared : qkv;
+                dispatch1D(e, "pf_conv", (10240u+255u)/256u, 256, {qkvOut, prepared, l.history, taps}, &M, 4);
                 barrier(e);
-                dispatch1D(e, "pf_delta_prep", (M*32u+7u)/8u, 256, {qkv, aOut, bOut, alog, bias}, &M, 4);
+                dispatch1D(e, "pf_delta_prep", (M*32u+7u)/8u, 256, {prepared, aOut, bOut, alog, bias}, &M, 4);
                 barrier(e);
-                dispatch1D(e, "pf_delta", 1536u/8u, 256, {qkv, aOut, bOut, l.state, recurrent}, &M, 4);
+                dispatch1D(e, "pf_delta", 1536u/8u, 256, {prepared, aOut, bOut, l.state, recurrent}, &M, 4);
                 barrier(e);
             }
             if (q8 == 1) {
@@ -448,7 +451,7 @@ struct PrefillEngine {
         gemm(e, l.prefix + "mlp.shared_expert.up_proj.weight", M, 640, 2560, Mpad, x, up, q8);
         barrier(e);
         uint32_t ngate = M * 640u;
-        dispatch1D(e, "pf_route", (M+7u)/8u, 256, {logits, ids, probs}, &M, 4);
+        dispatch1D(e, "pf_route", M, 32, {logits, ids, probs}, &M, 4);
         dispatch1D(e, "pf_swiglu", (ngate+255u)/256u, 256, {gate, up}, &ngate, 4);
         barrier(e);
         std::string ep = l.prefix + "mlp.experts.";
@@ -653,12 +656,11 @@ struct PrefillEngine {
 
     // Verify a block of M<=16 speculative tokens, capturing target taps & computing argmax for ALL M rows.
     // Snapshots persistent recurrent/conv/PLE/indexer state before execution for lossless rollback.
-    double verifyBlock(const std::vector<std::unique_ptr<DecoderLayer>> &layers,
-                       NGram *ple, Ref table, VerifyState &vs, Buffer tapBuf,
-                       const unsigned *tokens, unsigned M, unsigned pos0, uint32_t *outArgmax) {
+    id<MTLCommandBuffer> encodeVerify(const std::vector<std::unique_ptr<DecoderLayer>> &layers,
+                                      Ref table, VerifyState &vs, Buffer tapBuf,
+                                      unsigned M, unsigned pos0,
+                                      std::function<void(Encoder)> post=nullptr) {
         require(M >= 1 && M <= 16 && pos0 + M <= 2051, "Verify block out of dense bounds");
-        if (ple) ple->lookupBatch(tokens, M, pleEmb);
-        memcpy(tokBuf.contents, tokens, M * 4u);
         unsigned Mpad = 16u;
         int headMode = (layers.back()->q8Mode == 1 || layers.back()->q8Mode == 3) ? layers.back()->q8Mode : 0;
         @autoreleasepool {
@@ -710,13 +712,21 @@ struct PrefillEngine {
             barrier(e);
             uint32_t vocab = 248320u;
             dispatch1D(e, "df_argmax_rows", M, 256, {lmOut, argmaxIds}, &vocab, 4);
+            if (post) post(e);
             [e endEncoding];
-            [cb commit];
-            [cb waitUntilCompleted];
-            if (cb.error) throw std::runtime_error(cb.error.localizedDescription.UTF8String);
-            memcpy(outArgmax, argmaxIds.contents, M * 4u);
-            return (cb.GPUEndTime - cb.GPUStartTime) * 1e6;
+            return cb;
         }
+    }
+
+    double finishVerify(id<MTLCommandBuffer> cb, NGram &ple, const unsigned *tokens,
+                        unsigned M, uint32_t *outArgmax) {
+        ple.lookupBatch(tokens, M, pleEmb);
+        memcpy(tokBuf.contents, tokens, M * sizeof(unsigned));
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.error) throw std::runtime_error(cb.error.localizedDescription.UTF8String);
+        memcpy(outArgmax, argmaxIds.contents, M * sizeof(uint32_t));
+        return (cb.GPUEndTime - cb.GPUStartTime) * 1e6;
     }
 
     // Exact lossless rollback to `accepted` tokens (1..M-1) without recomputing any GEMM/MoE.
@@ -732,10 +742,6 @@ struct PrefillEngine {
                 if (l->global) {
                     [br copyFromBuffer:vs.global[gi].idxRawSnap sourceOffset:0 toBuffer:l->idxRaw destinationOffset:0 size:l->idxRaw.length];
                     ++gi;
-                } else {
-                    [br copyFromBuffer:vs.delta[di].stateSnap sourceOffset:0 toBuffer:l->state destinationOffset:0 size:l->state.length];
-                    [br copyFromBuffer:vs.delta[di].histSnap sourceOffset:0 toBuffer:l->history destinationOffset:0 size:l->history.length];
-                    ++di;
                 }
             }
             [br endEncoding];
@@ -750,18 +756,12 @@ struct PrefillEngine {
                     dispatch1D(e, "pf_indexer_k", 1, 32, {vs.global[gi].idxQk, ikw, l->idxRaw, l->idxBlocks}, pm, 8);
                     ++gi;
                 } else {
-                    const std::string p = l->prefix + "linear_attn.";
-                    Ref taps = weights.refs.at(p + "conv1d.weight");
-                    Ref alog = weights.refs.at(p + "A_log");
-                    Ref bias = weights.refs.at(p + "dt_bias");
-                    // Replay conv + delta_prep (note: vs.delta[di].a/b already converted to decay/beta during verifyBlock!)
-                    dispatch1D(e, "pf_conv", (10240u+255u)/256u, 256, {vs.delta[di].qkv, qkv, l->history, taps}, &accepted, 4);
-                    barrier(e);
-                    dispatch1D(e, "pf_delta_prep", (accepted*32u+7u)/8u, 256, {qkv, a, b, alog, bias}, &accepted, 4);
-                    barrier(e);
-                    dispatch1D(e, "pf_delta", 1536u/8u, 256, {qkv, vs.delta[di].a, vs.delta[di].b, l->state, recurrent}, &accepted, 4);
-                    barrier(e);
-                    ++di;
+                    // Independent layer-local replay: no shared scratch or inter-layer fences.
+                    const auto &saved = vs.delta[di++];
+                    dispatch1D(e, "pf_conv_prefix", 10240u/256u, 256,
+                               {saved.qkv, saved.histSnap, l->history}, &accepted, 4);
+                    dispatch1D(e, "pf_delta_prefix", 1536u/8u, 256,
+                               {saved.prepared, saved.a, saved.b, saved.stateSnap, l->state}, &accepted, 4);
                 }
             }
             [e endEncoding];

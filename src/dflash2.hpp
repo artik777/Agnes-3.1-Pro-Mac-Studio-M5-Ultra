@@ -92,7 +92,8 @@ struct DFlash2 {
                 vs.delta.push_back({
                     gpu.floats(l->state.length / 4u),
                     gpu.floats(l->history.length / 4u),
-                    gpu.floats(16u * 10240u),
+                    gpu.floats(16u * 10240u), // raw convolution inputs
+                    gpu.floats(16u * 10240u), // normalized QKV for prefix replay
                     gpu.floats(16u * 48u),
                     gpu.floats(16u * 48u),
                 });
@@ -162,43 +163,49 @@ struct DFlash2 {
         [e dispatchThreadgroups:MTLSizeMake((rem + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
 
-    // Project `rows` (1..2048) captured target taps at `pos0` into all 5 drafter KV ring caches.
-    void updateContext(unsigned pos0, unsigned rows) {
+    // Encode context projection into an existing encoder (fused with verify to avoid a second commit/wait).
+    void encodeUpdateContext(Encoder e, unsigned pos0, unsigned rows) {
         require(rows >= 1u && rows <= 2048u, "DFlash2 context chunk > 2048");
         unsigned Mpad = (rows > 16u) ? ((rows + 63u) & ~63u) : 16u;
+        barrier(e);
+        padBf16(e, taps, rows, 12800u, Mpad);
+        barrier(e);
+        naxBf16(e, taps, fc, ctxRaw, rows, 2560u, 12800u, Mpad);
+        barrier(e);
+        [e setComputePipelineState:gpu.pipelines.at("df_rmsnorm_f32")];
+        [e setBuffer:ctxRaw offset:0 atIndex:0];
+        [e setBuffer:hiddenNorm.buf offset:hiddenNorm.off atIndex:1];
+        [e setBuffer:ctxNorm offset:0 atIndex:2];
+        [e dispatchThreadgroups:MTLSizeMake(rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        padBf16(e, ctxNorm, rows, 2560u, Mpad);
+        barrier(e);
+        prepPC(e, ctxNorm, rows, 2560u, Mpad);
+        for (unsigned li = 0; li < Layers; ++li) {
+            naxPC(e, lw[li].kProjQ, kTmp, rows, 1024u, 2560u, Mpad);
+            naxPC(e, lw[li].vProjQ, vTmp, rows, 1024u, 2560u, Mpad);
+            barrier(e);
+            uint32_t rpm[3] = {rows, pos0, 0u};
+            [e setComputePipelineState:gpu.pipelines.at("df_qk_rope_kv")];
+            [e setBuffer:dfQRaw offset:0 atIndex:0];
+            [e setBuffer:kTmp offset:0 atIndex:1];
+            [e setBuffer:vTmp offset:0 atIndex:2];
+            [e setBuffer:lw[li].qNorm.buf offset:lw[li].qNorm.off atIndex:3];
+            [e setBuffer:lw[li].kNorm.buf offset:lw[li].kNorm.off atIndex:4];
+            [e setBuffer:dfQ offset:0 atIndex:5];
+            [e setBuffer:kCache[li] offset:0 atIndex:6];
+            [e setBuffer:vCache[li] offset:0 atIndex:7];
+            [e setBytes:rpm length:12 atIndex:8];
+            [e dispatchThreadgroups:MTLSizeMake(8, rows, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            barrier(e);
+        }
+    }
+
+    // Project `rows` (1..2048) captured target taps at `pos0` into all 5 drafter KV ring caches.
+    void updateContext(unsigned pos0, unsigned rows) {
         @autoreleasepool {
             auto cb = [gpu.queue commandBuffer];
             auto e = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
-            padBf16(e, taps, rows, 12800u, Mpad);
-            barrier(e);
-            naxBf16(e, taps, fc, ctxRaw, rows, 2560u, 12800u, Mpad);
-            barrier(e);
-            [e setComputePipelineState:gpu.pipelines.at("df_rmsnorm_f32")];
-            [e setBuffer:ctxRaw offset:0 atIndex:0];
-            [e setBuffer:hiddenNorm.buf offset:hiddenNorm.off atIndex:1];
-            [e setBuffer:ctxNorm offset:0 atIndex:2];
-            [e dispatchThreadgroups:MTLSizeMake(rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            padBf16(e, ctxNorm, rows, 2560u, Mpad);
-            barrier(e);
-            prepPC(e, ctxNorm, rows, 2560u, Mpad);
-            for (unsigned li = 0; li < Layers; ++li) {
-                naxPC(e, lw[li].kProjQ, kTmp, rows, 1024u, 2560u, Mpad);
-                naxPC(e, lw[li].vProjQ, vTmp, rows, 1024u, 2560u, Mpad);
-                barrier(e);
-                uint32_t rpm[3] = {rows, pos0, 0u};
-                [e setComputePipelineState:gpu.pipelines.at("df_qk_rope_kv")];
-                [e setBuffer:dfQRaw offset:0 atIndex:0];
-                [e setBuffer:kTmp offset:0 atIndex:1];
-                [e setBuffer:vTmp offset:0 atIndex:2];
-                [e setBuffer:lw[li].qNorm.buf offset:lw[li].qNorm.off atIndex:3];
-                [e setBuffer:lw[li].kNorm.buf offset:lw[li].kNorm.off atIndex:4];
-                [e setBuffer:dfQ offset:0 atIndex:5];
-                [e setBuffer:kCache[li] offset:0 atIndex:6];
-                [e setBuffer:vCache[li] offset:0 atIndex:7];
-                [e setBytes:rpm length:12 atIndex:8];
-                [e dispatchThreadgroups:MTLSizeMake(8, rows, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-                barrier(e);
-            }
+            encodeUpdateContext(e, pos0, rows);
             [e endEncoding];
             [cb commit];
             [cb waitUntilCompleted];
@@ -207,8 +214,8 @@ struct DFlash2 {
     }
 
     // Draft M-1 candidate tokens from explicit input block seq[0..M-1] (M = 8 or 16) at pos0.
-    double draftSeq(Ref targetEmbed, Weights &targetWeights, int headMode,
-                    const uint32_t *seq, unsigned M, unsigned pos0, uint32_t *outAll) {
+    id<MTLCommandBuffer> submitSeq(Ref targetEmbed, Weights &targetWeights, int headMode,
+                                   const uint32_t *seq, unsigned M, unsigned pos0) {
         constexpr unsigned Mpad = 16u;
         require(M >= 2u && M <= 16u, "DFlash2 block M out of range");
         @autoreleasepool {
@@ -406,30 +413,17 @@ struct DFlash2 {
             [e dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             [e endEncoding];
             [cb commit];
-            [cb waitUntilCompleted];
-            if (cb.error) throw std::runtime_error(cb.error.localizedDescription.UTF8String);
-            memcpy(outAll, static_cast<const uint32_t *>(draftIds.contents), M * 4u);
-            return (cb.GPUEndTime - cb.GPUStartTime) * 1e6;
+            return cb;
         }
     }
 
-    // Convenience: draft blk-1 tokens (blk = 8 or 16; chained=true does 2-pass 8+8 for blk=16).
-    double draft(Ref targetEmbed, Weights &targetWeights, int headMode,
-                 unsigned anchorTok, unsigned pos0, uint32_t *outDraft, unsigned blk=8u, bool chained=false) {
-        constexpr uint32_t MASK = 248077u;
-        uint32_t seq[16], pred[16];
-        seq[0] = anchorTok;
-        for (unsigned i = 1; i < 16u; ++i) seq[i] = MASK;
-        if (blk == 16u && chained) {
-            double t1 = draftSeq(targetEmbed, targetWeights, headMode, seq, 8u, pos0, pred);
-            for (unsigned i = 0; i < 7u; ++i) { outDraft[i] = pred[i + 1u]; seq[i + 1u] = pred[i + 1u]; }
-            double t2 = draftSeq(targetEmbed, targetWeights, headMode, seq, 16u, pos0, pred);
-            for (unsigned i = 7u; i < 15u; ++i) outDraft[i] = pred[i + 1u];
-            return t1 + t2;
-        }
-        double t = draftSeq(targetEmbed, targetWeights, headMode, seq, blk, pos0, pred);
-        for (unsigned i = 0; i + 1u < blk; ++i) outDraft[i] = pred[i + 1u];
-        return t;
+    // Row zero is the anchor. Only read the predictions after GPU completion.
+    double finishSeq(id<MTLCommandBuffer> cb, unsigned *block, unsigned first, unsigned end) {
+        [cb waitUntilCompleted];
+        if (cb.error) throw std::runtime_error(cb.error.localizedDescription.UTF8String);
+        memcpy(block + first, static_cast<const uint32_t *>(draftIds.contents) + first,
+               (end - first) * sizeof(uint32_t));
+        return (cb.GPUEndTime - cb.GPUStartTime) * 1e6;
     }
 };
 } // namespace agnes

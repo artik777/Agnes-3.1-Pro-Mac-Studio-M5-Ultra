@@ -137,7 +137,7 @@ struct Decoder {
         unsigned emitted = 1;
         emit(anchor);
         if (anchor==248044 || anchor==248046 || emitted>=limit) return;
-        double draftUs=0, verifyUs=0, emaAccept=4.0;
+        double draftUs=0, verifyUs=0, rollbackUs=0, emaAccept=4.0;
         unsigned steps=0, totalAccepted=0, fallbackToks=0;
         bool bypassed=false;
         auto t0=std::chrono::steady_clock::now();
@@ -153,7 +153,7 @@ struct Decoder {
         while (emitted < limit) {
             if (!bypassed && steps >= 6 && emaAccept < 2.4) bypassed = true;
             unsigned blk = (emaAccept < 2.6 && steps >= 3) ? 4u : maxBlk;
-            if (bypassed || pos + blk > 2051u || limit - emitted <= 1u) {
+            if (bypassed || pos + blk > std::min(maxCtx, 2051u) || limit - emitted <= 1u) {
                 step(anchor, HeadMode::Argmax);
                 anchor = argmaxToken();
                 emit(anchor);
@@ -161,22 +161,34 @@ struct Decoder {
                 if (anchor==248044 || anchor==248046) break;
                 continue;
             }
-            uint32_t draftToks[15], targetNext[16];
-            draftUs += drafter->draft(table, weights, headMode, anchor, pos, draftToks, blk == 4u ? 8u : blk, chained16 && blk == 16u);
-            unsigned block[16];
+            unsigned block[16], targetNext[16];
             block[0] = anchor;
-            for (unsigned m = 1; m < blk; ++m) block[m] = draftToks[m - 1u];
+            std::fill(block + 1, block + 16, 248077u);
             unsigned savedPrev = ple->prev, savedPrev2 = ple->prev2;
-            verifyUs += prefiller->verifyBlock(layers, ple.get(), table, drafter->vs, drafter->taps,
-                                               block, blk, pos, targetNext);
+            @autoreleasepool {
+                unsigned first = 1;
+                if (chained16 && blk == 16u) {
+                    auto seed = drafter->submitSeq(table, weights, headMode, block, 8, pos);
+                    draftUs += drafter->finishSeq(seed, block, 1, 8);
+                    first = 8;
+                }
+                auto draft = drafter->submitSeq(table, weights, headMode, block, std::max(8u, blk), pos);
+                // The GPU drafts while the CPU encodes the target. Token-dependent
+                // shared buffers are filled after draft completion, before commit.
+                auto verify = prefiller->encodeVerify(layers, table, drafter->vs, drafter->taps, blk, pos,
+                    [&](Encoder e){ drafter->encodeUpdateContext(e, pos, blk); });
+                draftUs += drafter->finishSeq(draft, block, first, blk);
+                verifyUs += prefiller->finishVerify(verify, *ple, block, blk, targetNext);
+            }
             unsigned k = 0;
-            while (k < blk - 1u && targetNext[k] == draftToks[k]) ++k;
+            while (k < blk - 1u && targetNext[k] == block[k+1]) ++k;
             unsigned accepted = k + 1u;
             double equiv = (blk == 4u && accepted == 4u) ? 5.0 : double(accepted);
             emaAccept = 0.7 * emaAccept + 0.3 * equiv;
-            drafter->updateContext(pos, accepted);
             if (accepted < blk) {
+                auto rb0 = std::chrono::steady_clock::now();
                 prefiller->rollback(layers, drafter->vs, pos, accepted);
+                rollbackUs += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now()-rb0).count();
                 ple->prev = savedPrev; ple->prev2 = savedPrev2;
                 for (unsigned m = 0; m < accepted; ++m) {
                     ple->prev2 = (block[m] == NGram::eos) ? NGram::eos : ple->prev;
@@ -188,7 +200,7 @@ struct Decoder {
             totalAccepted += accepted;
             bool stopped = false;
             for (unsigned m = 0; m < k && emitted < limit; ++m) {
-                unsigned tok = draftToks[m];
+                unsigned tok = block[m+1];
                 emit(tok); ++emitted;
                 if (tok==248044 || tok==248046) { stopped=true; break; }
             }
@@ -205,6 +217,7 @@ struct Decoder {
                      <<((emitted-1)/wallSec)<<" tok/s) | steps="<<steps
                      <<" accept="<<(steps ? double(totalAccepted)/steps : 0.0)<<" tok/step"
                      <<" | draft="<<(steps ? (draftUs/steps)/1e3 : 0.0)<<"ms verify="<<(steps ? (verifyUs/steps)/1e3 : 0.0)
+                     <<"ms rollback="<<(steps ? (rollbackUs/steps)/1e3 : 0.0)
                      <<"ms | c1_fallback="<<fallbackToks<<"\n";
         }
     }
@@ -339,6 +352,55 @@ int main(int argc,char **argv) {
                     double tps=(gen>1 && decSec>0) ? (gen-1)/decSec : 0.0;
                     std::cout<<"DONE "<<ttftMs<<" "<<tps<<" "<<gen<<std::endl;
                 }
+                return 0;
+            }
+            if (mode=="kprof") {
+                unsigned M = 8, Mpad = 16;
+                Decoder d(argv[1], 4, 4096, q8Dense);
+                auto &pf = *d.prefiller;
+                for (Buffer b : {pf.h,pf.norm,pf.low,pf.mix,pf.inj,pf.x,pf.aI8,pf.aMeta,pf.qg,pf.attn,pf.recurrent,pf.logits,pf.gate,pf.up,pf.mid,pf.moe,pf.skPart,pf.low}) if (b) memset(b.contents, 0, b.length);
+                auto &l = *d.layers[0];
+                std::string hp = l.prefix + "attn_hyper_connection.";
+                auto runK = [&](const char *name, auto fn) {
+                    @autoreleasepool {
+                        auto cb = [d.gpu.queue commandBuffer];
+                        auto e = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                        const int reps = 50;
+                        for (int r = 0; r < reps; ++r) { fn(e); [e memoryBarrierWithScope:MTLBarrierScopeBuffers]; }
+                        [e endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                        double us = (cb.GPUEndTime - cb.GPUStartTime) * 1e6 / reps;
+                        std::cout << "  " << name << " = " << us << " us  (x56L = " << us*56/1e3 << " ms)\n";
+                    }
+                };
+                Ref nw = d.weights.refs.at(hp + "hc_norm.weight");
+                Ref wi = d.weights.refs.at(hp + "block_inject_weight.weight");
+                auto [dq, dsb] = d.weights.q8Refs.at(hp + "input_mix_weight_down.weight");
+                auto [uq, usb] = d.weights.q8Refs.at(hp + "input_mix_weight_up.weight");
+                uint32_t mp[2] = {M, Mpad};
+                runK("hc_norm", [&](Encoder e){ pf.dispatch1D(e,"pf_hc_norm",4u*M,256,{pf.h,nw,pf.norm}); });
+                runK("block_inject", [&](Encoder e){ uint32_t mnk[3]={M,4,10240}; pf.dispatch1D(e,"pf_bf16_small_sk",M*4u,256,{wi,pf.norm,pf.inj},mnk,12); });
+                runK("hc_down_exact8_sk", [&](Encoder e){ uint32_t mnk[3]={M,320,10240}; pf.dispatch1D(e,"pf_q8_gemm_exact8_sk",320,256,{dq,dsb,pf.norm,pf.low},mnk,12); });
+                runK("hc_act_i8", [&](Encoder e){ pf.dispatch1D(e,"pf_hc_act_i8",Mpad,160,{pf.low,pf.aI8,pf.aMeta},mp,8); });
+                runK("hc_up_nax16", [&](Encoder e){ uint32_t mnkp[4]={M,10240,320,Mpad}; [e setComputePipelineState:d.gpu.pipelines.at("pf_w8a8_nax16")]; [e setBuffer:pf.aI8 offset:0 atIndex:0]; [e setBuffer:uq.buf offset:uq.off atIndex:1]; [e setBuffer:pf.aMeta offset:0 atIndex:2]; [e setBuffer:usb.buf offset:usb.off atIndex:3]; [e setBuffer:pf.mix offset:0 atIndex:4]; [e setBytes:mnkp length:16 atIndex:5]; [e dispatchThreadgroups:MTLSizeMake(160,1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)]; });
+                runK("hc_mix_i8_g", [&](Encoder e){ pf.dispatch1D(e,"pf_hc_mix_i8_g",(Mpad*40u+7u)/8u,256,{pf.norm,pf.mix,pf.x,pf.aI8,pf.aMeta},mp,8); });
+                runK("hc_mix", [&](Encoder e){ pf.dispatch1D(e,"pf_hc_mix",(M*2560u+255u)/256u,256,{pf.norm,pf.mix,pf.x},&M,4); });
+                runK("inject", [&](Encoder e){ pf.dispatch1D(e,"pf_inject",(M*10240u+255u)/256u,256,{pf.h,pf.attn,pf.inj},&M,4); });
+                runK("route", [&](Encoder e){ pf.dispatch1D(e,"pf_route",M,32,{pf.logits,pf.ids,pf.probs},&M,4); });
+                runK("swiglu", [&](Encoder e){ uint32_t ng=M*640u; pf.dispatch1D(e,"pf_swiglu",(ng+255u)/256u,256,{pf.gate,pf.up},&ng,4); });
+                runK("moe_group", [&](Encoder e){ pf.dispatch1D(e,"pf_moe_group",1,256,{pf.ids,pf.probs,pf.uniqIds,pf.uniqMask,pf.uniqSlots,pf.uniqProbs,pf.numUniq},&M,4); });
+                runK("gated_norm_i8", [&](Encoder e){ Ref gain = d.weights.refs.at(l.prefix + "linear_attn.norm.weight"); pf.dispatch1D(e,"pf_gated_norm_i8",(Mpad*48u+7u)/8u,256,{pf.recurrent,pf.z,gain,pf.aI8,pf.aMeta},mp,8); });
+                runK("hc_down_nax16", [&](Encoder e){ uint32_t mnkp[4]={M,320,10240,Mpad}; [e setComputePipelineState:d.gpu.pipelines.at("pf_w8a8_nax16")]; [e setBuffer:pf.aI8 offset:0 atIndex:0]; [e setBuffer:dq.buf offset:dq.off atIndex:1]; [e setBuffer:pf.aMeta offset:0 atIndex:2]; [e setBuffer:dsb.buf offset:dsb.off atIndex:3]; [e setBuffer:pf.low offset:0 atIndex:4]; [e setBytes:mnkp length:16 atIndex:5]; [e dispatchThreadgroups:MTLSizeMake(5,1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)]; });
+                runK("hc_down_nax16_sk16", [&](Encoder e){ uint32_t mnkp[4]={M,320,10240,Mpad}; uint32_t sk=16; [e setComputePipelineState:d.gpu.pipelines.at("pf_w8a8_nax16_sk")]; [e setBuffer:pf.aI8 offset:0 atIndex:0]; [e setBuffer:dq.buf offset:dq.off atIndex:1]; [e setBuffer:pf.aMeta offset:0 atIndex:2]; [e setBuffer:dsb.buf offset:dsb.off atIndex:3]; [e setBuffer:pf.skPart offset:0 atIndex:4]; [e setBytes:mnkp length:16 atIndex:5]; [e setBytes:&sk length:4 atIndex:6]; [e dispatchThreadgroups:MTLSizeMake(5,1,16) threadsPerThreadgroup:MTLSizeMake(128,1,1)]; });
+                auto [qq, qsb] = d.weights.q8Refs.at(d.layers[3]->prefix + "self_attn.q_proj.weight");
+                runK("q_proj_nax16", [&](Encoder e){ uint32_t mnkp[4]={M,12288,2560,Mpad}; [e setComputePipelineState:d.gpu.pipelines.at("pf_w8a8_nax16")]; [e setBuffer:pf.aI8 offset:0 atIndex:0]; [e setBuffer:qq.buf offset:qq.off atIndex:1]; [e setBuffer:pf.aMeta offset:0 atIndex:2]; [e setBuffer:qsb.buf offset:qsb.off atIndex:3]; [e setBuffer:pf.qg offset:0 atIndex:4]; [e setBytes:mnkp length:16 atIndex:5]; [e dispatchThreadgroups:MTLSizeMake(192,1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)]; });
+                auto [oq, osb] = d.weights.q8Refs.at(d.layers[3]->prefix + "self_attn.o_proj.weight");
+                runK("o_proj_nax16_sk4", [&](Encoder e){ uint32_t mnkp[4]={M,2560,6144,Mpad}; uint32_t sk=4; [e setComputePipelineState:d.gpu.pipelines.at("pf_w8a8_nax16_sk")]; [e setBuffer:pf.aI8 offset:0 atIndex:0]; [e setBuffer:oq.buf offset:oq.off atIndex:1]; [e setBuffer:pf.aMeta offset:0 atIndex:2]; [e setBuffer:osb.buf offset:osb.off atIndex:3]; [e setBuffer:pf.skPart offset:0 atIndex:4]; [e setBytes:mnkp length:16 atIndex:5]; [e setBytes:&sk length:4 atIndex:6]; [e dispatchThreadgroups:MTLSizeMake(40,1,4) threadsPerThreadgroup:MTLSizeMake(128,1,1)]; });
+                runK("full_hyper", [&](Encoder e){ pf.hyper(e, l, "attn_hyper_connection.", M, Mpad); });
+                runK("hc_up_q8exact8", [&](Encoder e){ uint32_t mnk[3]={M,10240,320}; pf.dispatch1D(e,"pf_q8_gemm_exact8",2560,128,{uq,usb,pf.low,pf.mix},mnk,12); });
+                runK("prep_norm_i8", [&](Encoder e){ uint32_t mkp[3]={M,10240,Mpad}; pf.dispatch1D(e,"pf_act_i8_f32",(Mpad*160u+7u)/8u,256,{pf.norm,pf.aI8,pf.aMeta},mkp,12); });
+                auto [lmq, lmsb] = d.weights.q8Refs.at("lm_head.weight");
+                runK("lm_head_nax16", [&](Encoder e){ uint32_t mnkp[4]={M,248320,2560,Mpad}; [e setComputePipelineState:d.gpu.pipelines.at("pf_w8a8_nax16")]; [e setBuffer:pf.aI8 offset:0 atIndex:0]; [e setBuffer:lmq.buf offset:lmq.off atIndex:1]; [e setBuffer:pf.aMeta offset:0 atIndex:2]; [e setBuffer:lmsb.buf offset:lmsb.off atIndex:3]; [e setBuffer:pf.lmOut offset:0 atIndex:4]; [e setBytes:mnkp length:16 atIndex:5]; [e dispatchThreadgroups:MTLSizeMake(3880,1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)]; });
+                runK("df_argmax", [&](Encoder e){ uint32_t vocab=248320u; [e setComputePipelineState:d.gpu.pipelines.at("df_argmax_rows")]; [e setBuffer:pf.lmOut offset:0 atIndex:0]; [e setBuffer:pf.argmaxIds offset:0 atIndex:1]; [e setBytes:&vocab length:4 atIndex:2]; [e dispatchThreadgroups:MTLSizeMake(M,1,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)]; });
                 return 0;
             }
             if (mode=="pfprof") {
@@ -612,7 +674,7 @@ int main(int argc,char **argv) {
                         }});
                         misc=run([&](Encoder e){ for(auto &l:d.layers){
                             d.prefiller->dispatch1D(e,"pf_inject",(M*10240u+255u)/256u,256,{d.prefiller->h,d.prefiller->attn,d.prefiller->inj},&M,4); d.prefiller->barrier(e);
-                            d.prefiller->dispatch1D(e,"pf_route",(M+7u)/8u,256,{d.prefiller->logits,d.prefiller->ids,d.prefiller->probs},&M,4);
+                            d.prefiller->dispatch1D(e,"pf_route",M,32,{d.prefiller->logits,d.prefiller->ids,d.prefiller->probs},&M,4);
                             uint32_t ng=M*640u; d.prefiller->dispatch1D(e,"pf_swiglu",(ng+255u)/256u,256,{d.prefiller->gate,d.prefiller->up},&ng,4); d.prefiller->barrier(e);
                             d.prefiller->dispatch1D(e,"pf_moe_group",1,256,{d.prefiller->ids,d.prefiller->probs,d.prefiller->uniqIds,d.prefiller->uniqMask,d.prefiller->uniqSlots,d.prefiller->uniqProbs,d.prefiller->numUniq},&M,4); d.prefiller->barrier(e);
                             if(!l->global){ d.prefiller->dispatch1D(e,"pf_gated_norm",(M*48u+7u)/8u,256,{d.prefiller->recurrent,d.prefiller->z,d.weights.refs.at(l->prefix+"linear_attn.norm.weight")},&M,4); d.prefiller->barrier(e); }

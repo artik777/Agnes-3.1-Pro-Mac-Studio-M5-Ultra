@@ -1833,16 +1833,17 @@ void pf_q8_gemm_m_bf16in(device const uchar *Wq, device const half2 *Wsb, device
     }
 }
 
-// Parallel 256-thread SRAM expert deduplication across M <= 16 verify tokens (<2 us instead of 100 us serial!).
+// Compact the 512 expert masks in ascending ID order using eight SIMD scans.
 [[kernel, max_total_threads_per_threadgroup(256)]]
 void pf_moe_group(device const uint *ids, device const float *probs,
                   device uint *uniqIds, device uint *uniqMask,
                   device uint *uniqSlots, device float *uniqProbs,
                   device uint *numUniq, constant uint &M,
-                  uint tid [[thread_index_in_threadgroup]]) {
+                  uint tid [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+                  uint lane [[thread_index_in_simdgroup]]) {
     threadgroup atomic_uint expMask[512];
     threadgroup uint expIdx[512];
-    threadgroup uint tgCount;
+    threadgroup uint counts[8];
     atomic_store_explicit(&expMask[tid], 0u, memory_order_relaxed);
     atomic_store_explicit(&expMask[tid + 256u], 0u, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1852,23 +1853,30 @@ void pf_moe_group(device const uint *ids, device const float *probs,
         atomic_fetch_or_explicit(&expMask[e], 1u << m, memory_order_relaxed);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (!tid) {
-        uint cnt = 0u;
-        for (uint e = 0u; e < 512u; ++e) {
-            uint mk = atomic_load_explicit(&expMask[e], memory_order_relaxed);
-            if (mk) {
-                expIdx[e] = cnt;
-                uniqIds[cnt] = e;
-                uniqMask[cnt] = mk;
-                ++cnt;
-            }
-        }
-        tgCount = cnt;
-        numUniq[0] = cnt;
-    }
+    uint e0 = tid * 2u;
+    uint mask0 = atomic_load_explicit(&expMask[e0], memory_order_relaxed);
+    uint mask1 = atomic_load_explicit(&expMask[e0+1u], memory_order_relaxed);
+    uint n = uint(mask0 != 0u) + uint(mask1 != 0u);
+    uint local = simd_prefix_exclusive_sum(n);
+    uint subtotal = simd_sum(n);
+    if (!lane) counts[sg] = subtotal;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint cnt = tgCount;
-    for (uint u = cnt + tid; u < total; u += 256u) { uniqIds[u] = 512u; uniqMask[u] = 0u; }
+    uint count = lane < 8u ? counts[lane] : 0u;
+    uint base = simd_broadcast(simd_prefix_exclusive_sum(count), sg) + local;
+    uint cnt = simd_sum(count);
+    if (!tid) numUniq[0] = cnt;
+    if (mask0) {
+        expIdx[e0] = base;
+        uniqIds[base] = e0;
+        uniqMask[base++] = mask0;
+    }
+    if (mask1) {
+        expIdx[e0+1u] = base;
+        uniqIds[base] = e0+1u;
+        uniqMask[base] = mask1;
+    }
+    if (tid >= cnt && tid < total) { uniqIds[tid] = 512u; uniqMask[tid] = 0u; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid < total) {
         uint m = tid / 10u, s = tid % 10u;
         uint u = expIdx[ids[tid]];
@@ -2963,22 +2971,34 @@ void pf_delta_prep(device float *qkv, device float *a, device float *b,
     }
 }
 
-// 4-V-channel-per-SIMD chunked Gated Delta recurrence (1536 SIMD groups -> 4x fewer Q/K/decay/beta loads, 0 redundant norms/exps!).
+// The convolution history is the last three rows of [old history; accepted raw QKV].
 [[kernel, max_total_threads_per_threadgroup(256)]]
-void pf_delta(device const float *qkv, device const float *decayBuf, device const float *betaBuf,
-              device float *state, device float *y, constant uint &M, ROW) {
+void pf_conv_prefix(device const float *raw, device const float *oldHistory,
+                    device float *history, constant uint &accepted, IDX) {
+    if (i >= 10240u) return;
+    for (uint j = 0; j < 3u; ++j) {
+        uint t = accepted + j;
+        history[3u*i+j] = t < 3u ? oldHistory[3u*i+t] : raw[(t-3u)*10240u+i];
+    }
+}
+
+// Four V channels per SIMD. Prefix replay reuses normalized K/V and skips the Q projection.
+template <bool Emit>
+inline void delta_scan(device const float *qkv, device const float *decayBuf, device const float *betaBuf,
+                       device const float *initial, device float *state, device float *y,
+                       uint M, uint gid, uint lane) {
     if (row >= 1536u) return; // 48 heads * (128 / 4) = 1536 SIMD groups
     uint head = row >> 5, v0 = (row & 31u) * 4u;
     uint r0 = head * 128u + v0;
     uint j4 = ((head / 3u) * 128u + lane * 4u) >> 2;
     device float4 *st = (device float4 *)state;
-    float4 s0 = st[ulong(r0) * 32u + lane];
-    float4 s1 = st[ulong(r0 + 1u) * 32u + lane];
-    float4 s2 = st[ulong(r0 + 2u) * 32u + lane];
-    float4 s3 = st[ulong(r0 + 3u) * 32u + lane];
+    device const float4 *src = (device const float4 *)initial;
+    float4 s0 = src[ulong(r0) * 32u + lane];
+    float4 s1 = src[ulong(r0 + 1u) * 32u + lane];
+    float4 s2 = src[ulong(r0 + 2u) * 32u + lane];
+    float4 s3 = src[ulong(r0 + 3u) * 32u + lane];
     for (uint t = 0u; t < M; ++t) {
         device const float *qt = qkv + ulong(t) * 10240u;
-        float4 q = ((device const float4 *)qt)[j4];
         float4 k = ((device const float4 *)(qt + 2048u))[j4];
         float dec = decayBuf[t * 48u + head];
         float bet = betaBuf[t * 48u + head];
@@ -2989,14 +3009,29 @@ void pf_delta(device const float *qkv, device const float *decayBuf, device cons
         float d2 = (vv.z - simd_sum(dot(k, s2))) * bet;
         float d3 = (vv.w - simd_sum(dot(k, s3))) * bet;
         s0 = fma(k, d0, s0); s1 = fma(k, d1, s1); s2 = fma(k, d2, s2); s3 = fma(k, d3, s3);
-        float o0 = simd_sum(dot(q, s0)), o1 = simd_sum(dot(q, s1));
-        float o2 = simd_sum(dot(q, s2)), o3 = simd_sum(dot(q, s3));
-        if (!lane) ((device float4 *)(y + ulong(t) * 6144u))[r0 >> 2] = float4(o0, o1, o2, o3);
+        if constexpr (Emit) {
+            float4 q = ((device const float4 *)qt)[j4];
+            float o0 = simd_sum(dot(q, s0)), o1 = simd_sum(dot(q, s1));
+            float o2 = simd_sum(dot(q, s2)), o3 = simd_sum(dot(q, s3));
+            if (!lane) ((device float4 *)(y + ulong(t) * 6144u))[r0 >> 2] = float4(o0, o1, o2, o3);
+        }
     }
     st[ulong(r0) * 32u + lane] = s0;
     st[ulong(r0 + 1u) * 32u + lane] = s1;
     st[ulong(r0 + 2u) * 32u + lane] = s2;
     st[ulong(r0 + 3u) * 32u + lane] = s3;
+}
+
+[[kernel, max_total_threads_per_threadgroup(256)]]
+void pf_delta(device const float *qkv, device const float *decayBuf, device const float *betaBuf,
+              device float *state, device float *y, constant uint &M, ROW) {
+    delta_scan<true>(qkv, decayBuf, betaBuf, state, state, y, M, gid, lane);
+}
+
+[[kernel, max_total_threads_per_threadgroup(256)]]
+void pf_delta_prefix(device const float *qkv, device const float *decay, device const float *beta,
+                     device const float *snapshot, device float *state, constant uint &accepted, ROW) {
+    delta_scan<false>(qkv, decay, beta, snapshot, state, nullptr, accepted, gid, lane);
 }
 
 // === CHUNKED WY-REPRESENTATION GATED DELTANET (C=64, Fused Parallel Conv1d + 113-TFLOPS Half-NAX + FP32 State!) ===
@@ -3426,6 +3461,7 @@ void pf_global_qk(device float *qg, device const float *k, device const float *v
     dst[lane + 32u] = r1;
     for (uint j = 2u; j < 8u; ++j) dst[lane + 32u * j] = t[j];
     if (isQ) {
+        if (pos0 != 0u || M < 32u) return;
         // Store head-major [24, M_pad, 256] bfloat for direct 0-SRAM NAX QK^T!
         device bfloat *qb = q_bf + (ulong(sub) * 2048u + m) * 256u;
         qb[lane] = bfloat(r0); qb[lane + 32u] = bfloat(r1);
@@ -3433,14 +3469,15 @@ void pf_global_qk(device float *qg, device const float *k, device const float *v
     } else {
         uint kvh = sub - 24u;
         device const float *vp = v + ulong(m) * 512u + base;
-        device bfloat *kb = k_bf + (ulong(kvh) * 2048u + pos) * 256u;
-        device bfloat *vb = v_bf + (ulong(kvh) * 2048u + pos) * 256u;
-        kb[lane] = bfloat(r0); kb[lane + 32u] = bfloat(r1);
-        for (uint j = 2u; j < 8u; ++j) kb[lane + 32u * j] = bfloat(t[j]);
-        for (uint j = lane; j < 256u; j += 32u) {
-            float vv = vp[j];
-            values[ulong(pos) * 512u + base + j] = vv;
-            vb[j] = bfloat(vv);
+        for (uint j = lane; j < 256u; j += 32u) values[ulong(pos) * 512u + base + j] = vp[j];
+        // Only the initial NAX chunk consumes the 2048-row BF16 scratch.
+        // Later verification may reach absolute positions 2048..2050.
+        if (pos0 == 0u && M >= 32u) {
+            device bfloat *kb = k_bf + (ulong(kvh) * 2048u + m) * 256u;
+            device bfloat *vb = v_bf + (ulong(kvh) * 2048u + m) * 256u;
+            kb[lane] = bfloat(r0); kb[lane + 32u] = bfloat(r1);
+            for (uint j = 2u; j < 8u; ++j) kb[lane + 32u * j] = bfloat(t[j]);
+            for (uint j = lane; j < 256u; j += 32u) vb[j] = bfloat(vp[j]);
         }
     }
 }
@@ -3626,11 +3663,12 @@ void pf_global_attn(device const float *qg, device const float *keys, device con
     out[ulong(m_idx) * 6144u + h * 256u + tid] = (val / l_all) * logistic(qgh[256u + tid]);
 }
 
-[[kernel, max_total_threads_per_threadgroup(256)]]
+[[kernel, max_total_threads_per_threadgroup(32)]]
 void pf_route(device const float *logits, device uint *ids, device float *p,
-              constant uint &M, ROW) {
-    if (row >= M) return;
-    device const float *lr = logits + ulong(row) * 512u;
+              constant uint &M, uint m_row [[threadgroup_position_in_grid]],
+              uint lane [[thread_index_in_simdgroup]]) {
+    if (m_row >= M) return;
+    device const float *lr = logits + ulong(m_row) * 512u;
     float local[16];
     for (uint j = 0u; j < 16u; ++j) local[j] = lr[32u * j + lane];
     float scores[10];
@@ -3639,13 +3677,13 @@ void pf_route(device const float *logits, device uint *ids, device float *p,
         for (uint j = 1u; j < 16u; ++j) if (local[j] > local[best]) best = j;
         scores[r] = simd_max(local[best]);
         uint id = simd_min(local[best] == scores[r] ? best * 32u + lane : 512u);
-        if (!lane) ids[row * 10u + r] = id;
+        if (!lane) ids[m_row * 10u + r] = id;
         if (id % 32u == lane) local[best] = -INFINITY;
     }
     if (!lane) {
         float den = 0.f;
         for (uint j = 0u; j < 10u; ++j) den += exp(scores[j] - scores[0]);
-        for (uint j = 0u; j < 10u; ++j) p[row * 10u + j] = exp(scores[j] - scores[0]) / den;
+        for (uint j = 0u; j < 10u; ++j) p[m_row * 10u + j] = exp(scores[j] - scores[0]) / den;
     }
 }
 
