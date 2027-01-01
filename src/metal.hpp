@@ -170,17 +170,39 @@ struct Weights {
     std::map<std::string, NSData *> mapped;
     std::vector<Buffer> slabs;
     struct Pool { Buffer slab = nil; size_t used = 0, cap = 0, chunk; };
-    Pool densePool{nil, 0, 0, 2ull << 30}, expertPool{nil, 0, 0, 16ull << 30};
+    Pool densePool{nil, 0, 0, 2ull << 30}, expertPool{nil, 0, 0, 8ull << 30};
     size_t totalBytes = 0;
     Buffer stageBuf = nil;
 
     Ref allocSlab(size_t bytes) {
         size_t aligned = (bytes + 255ull) & ~255ull;
+        if (aligned >= (512ull << 20)) {
+            // Large expert tensors (>= 512 MiB): exact allocation avoids multi-GiB slab fragmentation!
+            require(totalBytes + aligned <= (196ull << 30), "Safety cap: GPU allocation would exceed 196 GiB (swap protection)");
+            Buffer b = [gpu.device newBufferWithLength:aligned options:MTLResourceStorageModeShared];
+            require(b != nil, "Cannot allocate expert buffer");
+            if (gpu.pipelines.contains("touch_slab")) {
+                @autoreleasepool {
+                    uint32_t pages = uint32_t((aligned + 16383ull) >> 14);
+                    auto cb = [gpu.queue commandBuffer];
+                    auto e = [cb computeCommandEncoder];
+                    [e setComputePipelineState:gpu.pipelines.at("touch_slab")];
+                    [e setBuffer:b offset:0 atIndex:0];
+                    [e setBytes:&pages length:4 atIndex:1];
+                    [e dispatchThreadgroups:MTLSizeMake((pages + 255u) / 256u, 1, 1)
+                      threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    [e endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                }
+            }
+            slabs.push_back(b);
+            totalBytes += aligned;
+            return {b, 0};
+        }
         Pool &pool = aligned >= (256ull << 20) ? expertPool : densePool;
         if (!pool.slab || pool.used + aligned > pool.cap) {
             size_t cap = std::max(aligned, pool.chunk);
-            if (totalBytes + cap > (215ull << 30)) cap = aligned;
-            require(totalBytes + cap <= (215ull << 30), "Safety cap: GPU allocation would exceed 215 GiB");
+            if (totalBytes + cap > (196ull << 30)) cap = aligned;
+            require(totalBytes + cap <= (196ull << 30), "Safety cap: GPU allocation would exceed 196 GiB (swap protection)");
             pool.slab = [gpu.device newBufferWithLength:cap options:MTLResourceStorageModeShared];
             require(pool.slab != nil, "Cannot allocate weight slab");
             // Stripe 16 KiB pages across both M5 Ultra dies via 80-core GPU before CPU pread().
