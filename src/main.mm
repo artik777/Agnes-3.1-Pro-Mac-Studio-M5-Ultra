@@ -418,15 +418,21 @@ int main(int argc,char **argv) {
                 unsigned C = argc>=4 ? parse(argv[3], 32) : 4;
                 unsigned genN = argc>=5 ? parse(argv[4], 256) : 64;
                 Decoder d(argv[1], 56, ctx, q8Dense);
-                // Build C distinct deterministic prompts
+                // Build C prompts: either from user-supplied token IDs (argv[5..]) or deterministic prompts
+                std::vector<unsigned> basePrompt;
+                for (int i = 5; i < argc; ++i) basePrompt.push_back(parse(argv[i], 248319));
                 std::vector<std::vector<unsigned>> prompts(C);
                 std::vector<unsigned> limits(C, genN);
                 for (unsigned s = 0; s < C; ++s) {
-                    unsigned plen = 24u + (s % 5u) * 7u;
-                    prompts[s].resize(plen);
-                    prompts[s][0] = 248045u;
-                    for (unsigned j = 1; j < plen; ++j)
-                        prompts[s][j] = ((s * 997u + j * 131u + 42u) % 50000u) + 100u;
+                    if (!basePrompt.empty()) {
+                        prompts[s] = basePrompt;
+                    } else {
+                        unsigned plen = 24u + (s % 5u) * 7u;
+                        prompts[s].resize(plen);
+                        prompts[s][0] = 248045u;
+                        for (unsigned j = 1; j < plen; ++j)
+                            prompts[s][j] = ((s * 997u + j * 131u + 42u) % 50000u) + 100u;
+                    }
                 }
                 // 1. Reference C=1 decode on slot 0 and last slot
                 auto runRef = [&](const std::vector<unsigned> &p) {

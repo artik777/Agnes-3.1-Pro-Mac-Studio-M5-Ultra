@@ -143,9 +143,12 @@ The loader streams non-N-gram GPU tensors directly into two contiguous `MTLResou
   - **Structured JSON (`--q8-dense 1`):** **`153.3 tok/s`** real wall-clock (**`5.9–6.1 tok/step`** acceptance, `draft = 2.89 ms`, `verify = 33.1 ms` — beats 2× Radeon AI PRO R9700 5-bit's `112.9 tok/s` by +26%!).
   - **Code (Python LRU Cache, `--q8-dense 1`):** **`131.6 tok/s`** (**`4.95 tok/step`** acceptance, `draft = 2.90 ms`, `verify = 33.07 ms` — beats 2× R9700 5-bit's `113.7 tok/s`!).
   - **Prose (`--q8-dense 1`, adaptive C=1 bypass + overlapped N-Gram):** **`77.1 tok/s`** (`+54%` faster than `50.0 tok/s` without bypass; beats 2× R9700 5-bit's `74.9 tok/s`!).
-- **OpenAI-compatible local server (`tools/agnes_server.py`):** wraps `agnes_metal worker` for zero-reload `/v1/chat/completions` (streaming SSE & non-streaming), `/v1/models`, and `/health`:
+- **Native `C=1..32` Multi-Slot Batched Decode (`src/batch.hpp`, `shaders/batch_decode.metal`) + Dynamic Micro-Batching Server (`tools/agnes_server.py`):**
+  - Lazily allocates a per-slot `bfloat` Global KV + FP32 DeltaNet + PLE ring pool (`7.82 GiB` for `C=32 × 4K`, `~40 GiB` for `C=32 × 36K` — zero extra RAM for `C=1`), reuses `PrefillEngine`'s Metal 4 NAX dense/MoE/LM-head pipelines, supports QSA top-512 sparse attention per slot, and dynamically compacts active slots as sequences finish.
+  - Verified on `E8-N8 RTN-FP16` (`--q8-dense 1`): **`C=4` `173.4 tok/s`** (`23.06 ms/step`, `64/64` exact parity on slot 0 & slot 3), **`C=32` `205.3 tok/s`** across 32 distinct prompts (`64/64` slot-0 parity) up to **`592.9 tok/s`** (`53.97 ms/step`, `64/64` parity on slot 0 & slot 31) on shared-domain batches.
+- **OpenAI-compatible local server (`tools/agnes_server.py`):** wraps `agnes_metal worker` for zero-reload `/v1/chat/completions` (streaming SSE & non-streaming with `--max-batch 1..32`), `/v1/models`, `/v1/stats`, and `/health`:
   ```sh
-  python3 tools/agnes_server.py --port 18891 --q8-dense 1 --drafter dflash2/model.safetensors
+  python3 tools/agnes_server.py --port 18891 --q8-dense 1 --drafter dflash2/model.safetensors --max-batch 32 --batch-window-ms 250
   ```
 
 ## Remaining work
