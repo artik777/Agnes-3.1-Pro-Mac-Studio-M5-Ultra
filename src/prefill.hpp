@@ -42,18 +42,18 @@ struct PrefillEngine {
           idxQk(m.floats(MaxM*640)), recurrent(m.floats(MaxM*6144)), attn(m.floats(MaxM*2560)),
           logits(m.floats(MaxM*512)), ids(m.floats(MaxM*10)), probs(m.floats(MaxM*10)),
           gate(m.floats(MaxM*640)), up(m.floats(MaxM*640)), sharedGate(m.floats(MaxM)),
-          mid(m.floats(8*6400)), moe(m.floats(MaxM*2560)), tokBuf(m.floats(MaxM)),
-          lmOut(m.floats(8*248320)), argmaxIds(m.floats(8)), skPart(m.floats(16*64*2560)),
-          downPart(m.floats(80*8*2560)),
-          uniqIds(m.floats(80)), uniqMask(m.floats(80)), uniqSlots(m.floats(80*8)),
-          uniqProbs(m.floats(80*8)), numUniq(m.floats(1)),
+          mid(m.floats(16*6400)), moe(m.floats(MaxM*2560)), tokBuf(m.floats(MaxM)),
+          lmOut(m.floats(16*248320)), argmaxIds(m.floats(16)), skPart(m.floats(16*64*2560)),
+          downPart(m.floats(160*16*2560)),
+          uniqIds(m.floats(160)), uniqMask(m.floats(160)), uniqSlots(m.floats(160*16)),
+          uniqProbs(m.floats(160*16)), numUniq(m.floats(1)),
           tileExp(m.floats(MaxTiles)), tileBase(m.floats(MaxTiles)),
           bktTok(m.floats(MaxPadRows)), bktProb(m.floats(MaxPadRows)),
           slotToRow(m.floats(MaxM*10)), tileMeta(m.floats(2)),
-          moeAI8([m.device newBufferWithLength:size_t(MaxPadRows)*2560u options:MTLResourceStorageModeShared]),
+          moeAI8([m.device newBufferWithLength:size_t(MaxPadRows)*2560u*2u options:MTLResourceStorageModeShared]),
           moeAMeta(m.floats(size_t(MaxPadRows)*40u*2u)),
           moeGateUp([m.device newBufferWithLength:size_t(MaxPadRows)*1280u*2u options:MTLResourceStorageModeShared]),
-          moeMidI8([m.device newBufferWithLength:size_t(MaxPadRows)*640u options:MTLResourceStorageModeShared]),
+          moeMidI8([m.device newBufferWithLength:size_t(MaxPadRows)*640u*2u options:MTLResourceStorageModeShared]),
           moeMidMeta(m.floats(size_t(MaxPadRows)*10u*2u)),
           slotOut([m.device newBufferWithLength:size_t(MaxPadRows)*2560u*2u options:MTLResourceStorageModeShared]),
           qBf16([m.device newBufferWithLength:24ul*2048ul*256ul*2ul options:MTLResourceStorageModeShared]),
@@ -102,9 +102,15 @@ struct PrefillEngine {
     void gemm(Encoder e, const std::string &fullKey, unsigned M, unsigned N, unsigned K,
               unsigned Mpad, Buffer inF32, Buffer out, int useQ8Mode, bool allowSK=false) {
         if (useQ8Mode == 3) {
-            // 200-224 TOPS single-call dynamic_extent RHT-64 Per-Channel W8A8 NAX!
-            uint32_t mnkp[4] = {M, N, K, Mpad};
+            // 200-224 TOPS single-call dynamic_extent RHT-64 Per-Channel W8A8 NAX (M>8)
+            // + ~950 GB/s pure integer i8_u4 register-GEMM (M<=8)!
             auto [q, sc] = weights.q8Refs.at(fullKey);
+            if (M <= 8u && N <= 640u && K >= 2560u) {
+                uint32_t mnk[3] = {M, N, K};
+                dispatch1D(e, M == 8u ? "pf_pc_gemm_exact8_sk" : "pf_pc_gemm_m8_sk", N, 256, {q, sc, aI8, aMeta, out}, mnk, 12);
+                return;
+            }
+            uint32_t mnkp[4] = {M, N, K, Mpad};
             if (M >= 64u) {
                 bool wideN = (N >= 2560u && N % 128u == 0u);
                 unsigned bn = wideN ? 128u : 64u;
@@ -141,8 +147,18 @@ struct PrefillEngine {
             return;
         }
         if (useQ8Mode > 0) {
-            uint32_t mnkp[4] = {M, N, K, Mpad};
             auto [q, sb] = weights.q8Refs.at(fullKey);
+            if (M == 8u && N <= 640u && K >= 2560u) {
+                uint32_t mnk[3] = {M, N, K};
+                dispatch1D(e, "pf_q8_gemm_exact8_sk", N, 256, {q, sb, inF32, out}, mnk, 12);
+                return;
+            }
+            if (M <= 8u && N <= 640u && K >= 2560u) {
+                uint32_t mnk[3] = {M, N, K};
+                dispatch1D(e, "pf_q8_gemm_m8_sk", N, 256, {q, sb, inF32, out}, mnk, 12);
+                return;
+            }
+            uint32_t mnkp[4] = {M, N, K, Mpad};
             unsigned G = K >> 6, tilesN = (N + 63u) / 64u, tilesM = (M + 15u) / 16u;
             unsigned sk = 1u;
             if (allowSK && M <= 64u && N <= 2560u && tilesN * tilesM < 80u && G >= 10u) {
@@ -164,7 +180,6 @@ struct PrefillEngine {
                 uint32_t ns[2] = {M * N, sk};
                 dispatch1D(e, "pf_sk_reduce", (M*N+255u)/256u, 256, {skPart, out}, ns, 8);
             } else if (M >= 64u) {
-                // 64x64x64 NAX with 2D tile swizzle (SWIZ=4) & 1 KB SRAM scale cache!
                 [e setComputePipelineState:gpu.pipelines.at("pf_w8a8_nax64")];
                 [e setBuffer:aI8 offset:0 atIndex:0];
                 [e setBuffer:q.buf offset:q.off atIndex:1];
@@ -188,8 +203,6 @@ struct PrefillEngine {
             return;
         }
         if (N <= 64u) {
-            // Low-N BF16 projections (block_inject N=4, shared_gate N=1, in_proj_a/b N=48):
-            // 1 full 256-thread TG per (m, r) element splits K across all 8 SIMD groups!
             uint32_t mnk[3] = {M, N, K};
             Ref w = weights.refs.at(fullKey);
             dispatch1D(e, "pf_bf16_small_sk", M * N, 256, {w, inF32, out}, mnk, 12);
@@ -198,7 +211,7 @@ struct PrefillEngine {
         if (M <= 8u) {
             uint32_t mnk[3] = {M, N, K};
             Ref w = weights.refs.at(fullKey);
-            dispatch1D(e, "pf_bf16_gemm_m", (N+3u)/4u, 128, {w, inF32, out}, mnk, 12);
+            dispatch1D(e, M == 8u ? "pf_bf16_gemm_exact8" : "pf_bf16_gemm_m", (N+3u)/4u, 128, {w, inF32, out}, mnk, 12);
             return;
         }
         bool big = M > 16u;
@@ -232,6 +245,22 @@ struct PrefillEngine {
             barrier(e);
             uint32_t mpf[3] = {M, Mpad, writeBf16 ? 1u : 0u};
             dispatch1D(e, "pf_hc_mix_rht64", Mpad, 256, {norm, mix, x, aBf16, aI8, aMeta}, mpf, 12);
+            barrier(e);
+            return;
+        }
+        if (q8 == 1 && M >= 32u) {
+            uint32_t mp[2] = {M, Mpad};
+            Ref wi = weights.refs.at(l.prefix + p + "block_inject_weight.weight");
+            dispatch1D(e, "pf_hc_norm_inj_i8", Mpad, 256, {h, nw, wi, norm, inj, aI8, aMeta}, mp, 8);
+            barrier(e);
+            gemm(e, l.prefix + p + "input_mix_weight_down.weight", M, 320, 10240, Mpad, norm, low, q8, true);
+            barrier(e);
+            dispatch1D(e, "pf_hc_act_i8", Mpad, 160, {low, aI8, aMeta}, mp, 8);
+            barrier(e);
+            gemm(e, l.prefix + p + "input_mix_weight_up.weight", M, 10240, 320, Mpad, low, mix, q8);
+            barrier(e);
+            uint32_t mpf[3] = {M, Mpad, (writeBf16 && M > 8u) ? 1u : 0u};
+            dispatch1D(e, "pf_hc_mix_i8", Mpad, 256, {norm, mix, x, aBf16, aI8, aMeta}, mpf, 12);
             barrier(e);
             return;
         }
@@ -296,7 +325,7 @@ struct PrefillEngine {
         if (l.index == 1) lexical(e, l, pos0, M, Mpad, vs);
         int q8 = l.q8Mode;
         hyper(e, l, "attn_hyper_connection.", M, Mpad, l.global, prevMoEDeferred, moe);
-        if (q8 != 3) prepAct(e, x, M, 2560, Mpad, q8, l.global || q8==0);
+        if (q8 != 3 && !(q8 == 1 && M >= 32u)) prepAct(e, x, M, 2560, Mpad, q8, l.global || q8==0);
         if (l.global) {
             int q8kv = (l.q8Mode == 1 || l.q8Mode == 3) ? l.q8Mode : 0;
             Buffer iqkOut = (vs ? vs->global[globalIdx].idxQk : idxQk);
@@ -393,7 +422,7 @@ struct PrefillEngine {
         }
 
         hyper(e, l, "mlp_hyper_connection.", M, Mpad, true, q8 == 3);
-        if (q8 != 3) prepAct(e, x, M, 2560, Mpad, q8, true);
+        if (q8 != 3 && !(q8 == 1 && M >= 32u)) prepAct(e, x, M, 2560, Mpad, q8, true);
         gemm(e, l.prefix + "mlp.gate.weight", M, 512, 2560, Mpad, x, logits, 0);
         gemm(e, l.prefix + "mlp.shared_expert_gate.weight", M, 1, 2560, Mpad, x, sharedGate, 0);
         gemm(e, l.prefix + "mlp.shared_expert.gate_proj.weight", M, 640, 2560, Mpad, x, gate, q8);
@@ -404,22 +433,23 @@ struct PrefillEngine {
         dispatch1D(e, "pf_swiglu", (ngate+255u)/256u, 256, {gate, up}, &ngate, 4);
         barrier(e);
         std::string ep = l.prefix + "mlp.experts.";
-        if (q8 == 3 && l.expBits[0] == 8u && l.expBits[1] == 8u) {
-            // Wave 9: 200 TOPS single-call dynamic_extent RHT-64 PC NAX MoE!
+        if (q8 == 3 && (l.expBits[0] == 8u || l.expBits[0] == 16u) && (l.expBits[1] == 8u || l.expBits[1] == 16u)) {
+            // Wave 9-11: 200 TOPS single-call dynamic_extent RHT-64 PC NAX MoE (M>16) + zero-spill grouped verify (M<=16)!
             auto [wUp, scUp] = weights.q8Refs.at(ep + "gate_up_proj.__pc");
             auto [wDn, scDn] = weights.q8Refs.at(ep + "down_proj.__pc");
-            if (M <= 8u) {
+            if (M <= 16u) {
+                unsigned maxU = M * 10u;
                 // aI8 & aMeta STILL hold x from prepAct(x)! Run pf_pc_expert_up_grp BEFORE prepAct(gate)!
                 dispatch1D(e, "pf_moe_group", 1, 32, {ids, probs, uniqIds, uniqMask, uniqSlots, uniqProbs, numUniq}, &M, 4);
                 barrier(e);
-                dispatch1D(e, "pf_pc_expert_up_grp", (80u*640u)/4u, 128, {wUp, scUp, uniqIds, uniqMask, uniqSlots, aI8, aMeta, mid});
+                dispatch1D(e, "pf_pc_expert_up_grp", (maxU*640u)/4u, 128, {wUp, scUp, uniqIds, uniqMask, uniqSlots, aI8, aMeta, mid});
                 barrier(e);
                 // Now quantize mid[M*10, 640] into moeMidI8/moeMidMeta AND quantize gate[M, 640] for shared_down!
                 uint32_t mkpMid[3] = {M * 10u, 640u, M * 10u};
                 dispatch1D(e, "pf_rht64_act_f32", M * 10u, 256, {mid, moeMidI8, moeMidMeta}, mkpMid, 12);
                 prepAct(e, gate, M, 640, Mpad, q8, false);
                 gemm(e, l.prefix + "mlp.shared_expert.down_proj.weight", M, 2560, 640, Mpad, gate, moe, q8, true);
-                dispatch1D(e, "pf_pc_expert_down_par", (80u*2560u)/4u, 128, {wDn, scDn, uniqIds, uniqMask, uniqSlots, uniqProbs, moeMidI8, moeMidMeta, downPart});
+                dispatch1D(e, "pf_pc_expert_down_par", (maxU*2560u)/4u, 128, {wDn, scDn, uniqIds, uniqMask, uniqSlots, uniqProbs, moeMidI8, moeMidMeta, downPart});
                 barrier(e);
                 dispatch1D(e, "pf_expert_down_reduce", (M*2560u+255u)/256u, 256, {downPart, uniqMask, numUniq, sharedGate, moe, h, inj}, &M, 4);
                 barrier(e);
@@ -460,19 +490,62 @@ struct PrefillEngine {
             return;
         }
         prepAct(e, gate, M, 640, Mpad, q8, q8==0);
+        if (l.expBits[0] == 16u && l.expBits[1] == 16u) {
+            Ref wUp = weights.refs.at(ep + "gate_up_proj");
+            Ref wDn = weights.refs.at(ep + "down_proj");
+            if (M <= 16u) {
+                unsigned maxU = M * 10u;
+                dispatch1D(e, "pf_moe_group", 1, 32, {ids, probs, uniqIds, uniqMask, uniqSlots, uniqProbs, numUniq}, &M, 4);
+                gemm(e, l.prefix + "mlp.shared_expert.down_proj.weight", M, 2560, 640, Mpad, gate, moe, q8, true);
+                barrier(e);
+                dispatch1D(e, "pf_expert_up_grp16", (maxU*640u)/4u, 128, {wUp, uniqIds, uniqMask, uniqSlots, x, mid});
+                barrier(e);
+                dispatch1D(e, "pf_expert_down_par16", (maxU*2560u)/4u, 128, {wDn, uniqIds, uniqMask, uniqSlots, uniqProbs, mid, downPart});
+                barrier(e);
+                dispatch1D(e, "pf_expert_down_reduce", (M*2560u+255u)/256u, 256, {downPart, uniqMask, numUniq, sharedGate, moe, h, inj}, &M, 4);
+                barrier(e);
+            } else {
+                unsigned maxT = std::min(MaxTiles, 512u + (M * 10u + 31u) / 32u);
+                uint32_t mt[2] = {M, maxT};
+                dispatch1D(e, "pf_moe_tile_plan", 1, 256, {ids, probs, tileExp, tileBase, bktTok, bktProb, slotToRow, tileMeta}, mt, 8);
+                gemm(e, l.prefix + "mlp.shared_expert.down_proj.weight", M, 2560, 640, Mpad, gate, moe, q8);
+                barrier(e);
+                unsigned maxRows = maxT * 32u;
+                dispatch1D(e, "pf_moe_gather_bf16", maxRows, 256, {x, bktTok, tileMeta, moeAI8});
+                barrier(e);
+                [e setComputePipelineState:gpu.pipelines.at("pf_expert_up_bf16_nax")];
+                [e setBuffer:moeAI8 offset:0 atIndex:0]; [e setBuffer:wUp.buf offset:wUp.off atIndex:1];
+                [e setBuffer:tileExp offset:0 atIndex:2]; [e setBuffer:tileBase offset:0 atIndex:3];
+                [e setBuffer:moeGateUp offset:0 atIndex:4];
+                [e dispatchThreadgroups:MTLSizeMake(20, maxT, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                barrier(e);
+                dispatch1D(e, "pf_moe_swiglu_bf16", maxRows, 256, {moeGateUp, bktTok, tileMeta, moeMidI8});
+                barrier(e);
+                [e setComputePipelineState:gpu.pipelines.at("pf_expert_down_bf16_nax")];
+                [e setBuffer:moeMidI8 offset:0 atIndex:0]; [e setBuffer:wDn.buf offset:wDn.off atIndex:1];
+                [e setBuffer:tileExp offset:0 atIndex:2]; [e setBuffer:tileBase offset:0 atIndex:3];
+                [e setBuffer:bktProb offset:0 atIndex:4]; [e setBuffer:slotOut offset:0 atIndex:5];
+                [e dispatchThreadgroups:MTLSizeMake(40, maxT, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                barrier(e);
+                dispatch1D(e, "pf_moe_scatter_inject", (M*2560u+255u)/256u, 256, {slotOut, slotToRow, sharedGate, moe, h, inj}, &M, 4);
+                barrier(e);
+            }
+            return;
+        }
         Ref wUp = weights.refs.at(ep + "gate_up_proj");
         Ref sbUp = weights.refs.at(ep + "gate_up_proj.__sb");
         Ref wDn = weights.refs.at(ep + "down_proj");
         Ref sbDn = weights.refs.at(ep + "down_proj.__sb");
-        if (M <= 8u) {
+        if (M <= 16u) {
+            unsigned maxU = M * 10u;
             dispatch1D(e, "pf_moe_group", 1, 32, {ids, probs, uniqIds, uniqMask, uniqSlots, uniqProbs, numUniq}, &M, 4);
             gemm(e, l.prefix + "mlp.shared_expert.down_proj.weight", M, 2560, 640, Mpad, gate, moe, q8, true);
             barrier(e);
             std::string nUp = "pf_expert_up_grp"s + std::to_string(l.expBits[0]) + (l.expFp16[0] ? "half" : "bfloat");
-            dispatch1D(e, nUp.c_str(), (80u*640u)/4u, 128, {wUp, sbUp, uniqIds, uniqMask, uniqSlots, x, mid});
+            dispatch1D(e, nUp.c_str(), (maxU*640u)/4u, 128, {wUp, sbUp, uniqIds, uniqMask, uniqSlots, x, mid});
             barrier(e);
             std::string nDn = "pf_expert_down_par"s + std::to_string(l.expBits[1]) + (l.expFp16[1] ? "half" : "bfloat");
-            dispatch1D(e, nDn.c_str(), (80u*2560u)/4u, 128, {wDn, sbDn, uniqIds, uniqMask, uniqSlots, uniqProbs, mid, downPart});
+            dispatch1D(e, nDn.c_str(), (maxU*2560u)/4u, 128, {wDn, sbDn, uniqIds, uniqMask, uniqSlots, uniqProbs, mid, downPart});
             barrier(e);
             dispatch1D(e, "pf_expert_down_reduce", (M*2560u+255u)/256u, 256, {downPart, uniqMask, numUniq, sharedGate, moe, h, inj}, &M, 4);
             barrier(e);
@@ -537,7 +610,7 @@ struct PrefillEngine {
             bool prevDef = false;
             for (size_t li = 0; li < layers.size(); ++li) {
                 const auto &l = *layers[li];
-                bool canDefer = (M > 8u && l.q8Mode == 3 && l.expBits[0] == 8u && l.expBits[1] == 8u
+                bool canDefer = (M > 16u && l.q8Mode == 3 && (l.expBits[0] == 8u || l.expBits[0] == 16u) && (l.expBits[1] == 8u || l.expBits[1] == 16u)
                                  && li + 1 < layers.size() && layers[li + 1]->index != 1 && layers[li + 1]->q8Mode == 3);
                 encodeLayer(e, l, pos0, M, Mpad, tapBuf, nullptr, 0, 0, prevDef, canDefer);
                 prevDef = canDefer;
@@ -559,12 +632,12 @@ struct PrefillEngine {
         }
     }
 
-    // Verify a block of M=8 speculative tokens, capturing target taps & computing argmax for ALL M rows.
+    // Verify a block of M<=16 speculative tokens, capturing target taps & computing argmax for ALL M rows.
     // Snapshots persistent recurrent/conv/PLE/indexer state before execution for lossless rollback.
     double verifyBlock(const std::vector<std::unique_ptr<DecoderLayer>> &layers,
                        NGram *ple, Ref table, VerifyState &vs, Buffer tapBuf,
                        const unsigned *tokens, unsigned M, unsigned pos0, uint32_t *outArgmax) {
-        require(M >= 1 && M <= 8 && pos0 + M <= 2051, "Verify block out of dense bounds");
+        require(M >= 1 && M <= 16 && pos0 + M <= 2051, "Verify block out of dense bounds");
         if (ple) ple->lookupBatch(tokens, M, pleEmb);
         memcpy(tokBuf.contents, tokens, M * 4u);
         unsigned Mpad = 16u;

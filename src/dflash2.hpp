@@ -11,8 +11,9 @@ struct DFlash2 {
     Weights dfWeights;
     struct LayerW {
         Ref inLn, postLn, aconvBase, aconvProj, mconvBase, mconvProj;
-        Ref qProj, kProj, vProj, oProj, qNorm, kNorm;
-        Ref gateProj, upProj, downProj;
+        Ref qNorm, kNorm;
+        std::pair<Ref, Ref> qProjQ, kProjQ, vProjQ, oProjQ;
+        std::pair<Ref, Ref> gateProjQ, upProjQ, downProjQ;
     };
     Ref fc, hiddenNorm, finalNorm;
     std::array<LayerW, Layers> lw;
@@ -42,15 +43,15 @@ struct DFlash2 {
                 dfWeights.getRef(p + "attention_conv.kernel_projection.weight", @[@640, @2560]),
                 dfWeights.getRef(p + "mlp_conv.base_kernel", @[@2, @2, @2560]),
                 dfWeights.getRef(p + "mlp_conv.kernel_projection.weight", @[@640, @2560]),
-                dfWeights.getRef(p + "self_attn.q_proj.weight", @[@4096, @2560]),
-                dfWeights.getRef(p + "self_attn.k_proj.weight", @[@1024, @2560]),
-                dfWeights.getRef(p + "self_attn.v_proj.weight", @[@1024, @2560]),
-                dfWeights.getRef(p + "self_attn.o_proj.weight", @[@2560, @4096]),
                 dfWeights.getRef(p + "self_attn.q_norm.weight", @[@128]),
                 dfWeights.getRef(p + "self_attn.k_norm.weight", @[@128]),
-                dfWeights.getRef(p + "mlp.gate_proj.weight", @[@7680, @2560]),
-                dfWeights.getRef(p + "mlp.up_proj.weight", @[@7680, @2560]),
-                dfWeights.getRef(p + "mlp.down_proj.weight", @[@2560, @7680]),
+                dfWeights.getPC(p + "self_attn.q_proj.weight", 4096, 2560),
+                dfWeights.getPC(p + "self_attn.k_proj.weight", 1024, 2560),
+                dfWeights.getPC(p + "self_attn.v_proj.weight", 1024, 2560),
+                dfWeights.getPC(p + "self_attn.o_proj.weight", 2560, 4096),
+                dfWeights.getPC(p + "mlp.gate_proj.weight", 7680, 2560),
+                dfWeights.getPC(p + "mlp.up_proj.weight", 7680, 2560),
+                dfWeights.getPC(p + "mlp.down_proj.weight", 2560, 7680),
             };
             kCache[i] = allocBf16(Ring * 1024u);
             vCache[i] = allocBf16(Ring * 1024u);
@@ -74,26 +75,26 @@ struct DFlash2 {
         dfUpd = gpu.floats(16u * 2560u);
         dfGate = gpu.floats(16u * 7680u);
         dfUp = gpu.floats(16u * 7680u);
-        draftLogits = gpu.floats(8u * 248320u);
-        draftIds = gpu.floats(8u);
-        draftAI8 = [m.device newBufferWithLength:16u * 2560u options:MTLResourceStorageModeShared];
-        draftAMeta = gpu.floats(16u * 40u * 2u);
+        draftLogits = gpu.floats(16u * 248320u);
+        draftIds = gpu.floats(16u);
+        draftAI8 = [m.device newBufferWithLength:2048u * 7680u options:MTLResourceStorageModeShared];
+        draftAMeta = gpu.floats(2048u * 4u);
 
-        // Allocate persistent-state snapshot buffers for lossless M=8 rollback (~152 MB total).
+        // Allocate persistent-state snapshot buffers for lossless M<=16 rollback (~156 MB total).
         for (auto &l : targetLayers) {
             if (l->index == 1 && l->pleHistory) {
                 vs.pleSnap = gpu.floats(l->pleHistory.length / 4u);
-                vs.pleNorm = gpu.floats(8u * 10240u);
+                vs.pleNorm = gpu.floats(16u * 10240u);
             }
             if (l->global) {
-                vs.global.push_back({gpu.floats(l->idxRaw.length / 4u), gpu.floats(8u * 640u)});
+                vs.global.push_back({gpu.floats(l->idxRaw.length / 4u), gpu.floats(16u * 640u)});
             } else {
                 vs.delta.push_back({
                     gpu.floats(l->state.length / 4u),
                     gpu.floats(l->history.length / 4u),
-                    gpu.floats(8u * 10240u),
-                    gpu.floats(8u * 48u),
-                    gpu.floats(8u * 48u),
+                    gpu.floats(16u * 10240u),
+                    gpu.floats(16u * 48u),
+                    gpu.floats(16u * 48u),
                 });
             }
         }
@@ -107,6 +108,36 @@ struct DFlash2 {
     }
 
     void barrier(Encoder e) { [e memoryBarrierWithScope:MTLBarrierScopeBuffers]; }
+
+    void prepPC(Encoder e, Buffer A, unsigned M, unsigned K, unsigned Mpad) {
+        uint32_t mkp[3] = {M, K, Mpad};
+        [e setComputePipelineState:gpu.pipelines.at("pf_rht64_act_bf16")];
+        [e setBuffer:A offset:0 atIndex:0];
+        [e setBuffer:draftAI8 offset:0 atIndex:1];
+        [e setBuffer:draftAMeta offset:0 atIndex:2];
+        [e setBytes:mkp length:12 atIndex:3];
+        [e dispatchThreadgroups:MTLSizeMake(Mpad, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        barrier(e);
+    }
+
+    void naxPC(Encoder e, std::pair<Ref, Ref> W, Buffer C, unsigned M, unsigned N, unsigned K, unsigned Mpad) {
+        uint32_t mnkp[4] = {M, N, K, Mpad};
+        if (M >= 64u) {
+            bool wideN = (N >= 2560u && N % 128u == 0u);
+            unsigned bn = wideN ? 128u : 64u;
+            [e setComputePipelineState:gpu.pipelines.at(wideN ? "pf_pc_nax64x128" : "pf_pc_nax64x64")];
+            [e setBuffer:draftAI8 offset:0 atIndex:0]; [e setBuffer:W.first.buf offset:W.first.off atIndex:1];
+            [e setBuffer:draftAMeta offset:0 atIndex:2]; [e setBuffer:W.second.buf offset:W.second.off atIndex:3];
+            [e setBuffer:C offset:0 atIndex:4]; [e setBytes:mnkp length:16 atIndex:5];
+            [e dispatchThreadgroups:MTLSizeMake((N + bn - 1u) / bn, (M + 63u) / 64u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else {
+            [e setComputePipelineState:gpu.pipelines.at("pf_pc_nax16x64")];
+            [e setBuffer:draftAI8 offset:0 atIndex:0]; [e setBuffer:W.first.buf offset:W.first.off atIndex:1];
+            [e setBuffer:draftAMeta offset:0 atIndex:2]; [e setBuffer:W.second.buf offset:W.second.off atIndex:3];
+            [e setBuffer:C offset:0 atIndex:4]; [e setBytes:mnkp length:16 atIndex:5];
+            [e dispatchThreadgroups:MTLSizeMake((N + 63u) / 64u, (M + 15u) / 16u, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        }
+    }
 
     void naxBf16(Encoder e, Buffer A, Ref W, Buffer C, unsigned M, unsigned N, unsigned K, unsigned Mpad) {
         bool big = M > 16u;
@@ -149,9 +180,10 @@ struct DFlash2 {
             [e dispatchThreadgroups:MTLSizeMake(rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             padBf16(e, ctxNorm, rows, 2560u, Mpad);
             barrier(e);
+            prepPC(e, ctxNorm, rows, 2560u, Mpad);
             for (unsigned li = 0; li < Layers; ++li) {
-                naxBf16(e, ctxNorm, lw[li].kProj, kTmp, rows, 1024u, 2560u, Mpad);
-                naxBf16(e, ctxNorm, lw[li].vProj, vTmp, rows, 1024u, 2560u, Mpad);
+                naxPC(e, lw[li].kProjQ, kTmp, rows, 1024u, 2560u, Mpad);
+                naxPC(e, lw[li].vProjQ, vTmp, rows, 1024u, 2560u, Mpad);
                 barrier(e);
                 uint32_t rpm[3] = {rows, pos0, 0u};
                 [e setComputePipelineState:gpu.pipelines.at("df_qk_rope_kv")];
@@ -174,18 +206,20 @@ struct DFlash2 {
         }
     }
 
-    // Draft 7 candidate tokens from `anchorTok` at position `pos0` using shared target embed & lm_head.
-    double draft(Ref targetEmbed, Weights &targetWeights, int headMode,
-                 unsigned anchorTok, unsigned pos0, uint32_t outDraft[7]) {
-        constexpr unsigned M = 8u, Mpad = 16u;
+    // Draft M-1 candidate tokens from explicit input block seq[0..M-1] (M = 8 or 16) at pos0.
+    double draftSeq(Ref targetEmbed, Weights &targetWeights, int headMode,
+                    const uint32_t *seq, unsigned M, unsigned pos0, uint32_t *outAll) {
+        constexpr unsigned Mpad = 16u;
+        require(M >= 2u && M <= 16u, "DFlash2 block M out of range");
         @autoreleasepool {
             auto cb = [gpu.queue commandBuffer];
             auto e = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
-            // 1. Block embed: row 0 = anchor, rows 1..7 = mask (248077)
+            // 1. Block embed from explicit token array seq[0..M-1]
             [e setComputePipelineState:gpu.pipelines.at("df_block_embed")];
             [e setBuffer:targetEmbed.buf offset:targetEmbed.off atIndex:0];
             [e setBuffer:dfX offset:0 atIndex:1];
-            [e setBytes:&anchorTok length:4 atIndex:2];
+            [e setBytes:seq length:M * 4u atIndex:2];
+            [e setBytes:&M length:4 atIndex:3];
             [e dispatchThreadgroups:MTLSizeMake((M*2560u+255u)/256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             padBf16(e, dfX, M, 2560u, Mpad);
             barrier(e);
@@ -209,13 +243,15 @@ struct DFlash2 {
                 [e setBuffer:dfDyn offset:0 atIndex:1];
                 [e setBuffer:L.aconvBase.buf offset:L.aconvBase.off atIndex:2];
                 [e setBuffer:dfC0 offset:0 atIndex:3];
+                [e setBytes:&M length:4 atIndex:4];
                 [e dispatchThreadgroups:MTLSizeMake((M*2560u+255u)/256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 padBf16(e, dfC0, M, 2560u, Mpad);
                 barrier(e);
-                // Q, K, V projections
-                naxBf16(e, dfC0, L.qProj, dfQRaw, M, 4096u, 2560u, Mpad);
-                naxBf16(e, dfC0, L.kProj, dfKRaw, M, 1024u, 2560u, Mpad);
-                naxBf16(e, dfC0, L.vProj, dfVRaw, M, 1024u, 2560u, Mpad);
+                // Q, K, V projections (224 TOPS RHT-64 PC INT8 NAX -> 2x faster draft!)
+                prepPC(e, dfC0, M, 2560u, Mpad);
+                naxPC(e, L.qProjQ, dfQRaw, M, 4096u, 2560u, Mpad);
+                naxPC(e, L.kProjQ, dfKRaw, M, 1024u, 2560u, Mpad);
+                naxPC(e, L.vProjQ, dfVRaw, M, 1024u, 2560u, Mpad);
                 barrier(e);
                 // QK norm + NeoX RoPE + ring KV write
                 uint32_t rpm[3] = {M, pos0, 1u};
@@ -232,23 +268,26 @@ struct DFlash2 {
                 [e dispatchThreadgroups:MTLSizeMake(40, M, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
                 barrier(e);
                 // Non-causal sliding-window attention
+                uint32_t pm[2] = {pos0, M};
                 [e setComputePipelineState:gpu.pipelines.at("df_attn")];
                 [e setBuffer:dfQ offset:0 atIndex:0];
                 [e setBuffer:kCache[li] offset:0 atIndex:1];
                 [e setBuffer:vCache[li] offset:0 atIndex:2];
                 [e setBuffer:dfAttn offset:0 atIndex:3];
-                [e setBytes:&pos0 length:4 atIndex:4];
+                [e setBytes:pm length:8 atIndex:4];
                 [e dispatchThreadgroups:MTLSizeMake(32, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 padBf16(e, dfAttn, M, 4096u, Mpad);
                 barrier(e);
                 // O proj + attention_conv finish + residual add
-                naxBf16(e, dfAttn, L.oProj, dfUpd, M, 2560u, 4096u, Mpad);
+                prepPC(e, dfAttn, M, 4096u, Mpad);
+                naxPC(e, L.oProjQ, dfUpd, M, 2560u, 4096u, Mpad);
                 barrier(e);
                 [e setComputePipelineState:gpu.pipelines.at("df_conv_finish_add")];
                 [e setBuffer:dfX offset:0 atIndex:0];
                 [e setBuffer:dfUpd offset:0 atIndex:1];
                 [e setBuffer:dfDyn offset:0 atIndex:2];
                 [e setBuffer:L.aconvBase.buf offset:L.aconvBase.off atIndex:3];
+                [e setBytes:&M length:4 atIndex:4];
                 [e dispatchThreadgroups:MTLSizeMake((M*2560u+255u)/256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 barrier(e);
 
@@ -268,12 +307,14 @@ struct DFlash2 {
                 [e setBuffer:dfDyn offset:0 atIndex:1];
                 [e setBuffer:L.mconvBase.buf offset:L.mconvBase.off atIndex:2];
                 [e setBuffer:dfC0 offset:0 atIndex:3];
+                [e setBytes:&M length:4 atIndex:4];
                 [e dispatchThreadgroups:MTLSizeMake((M*2560u+255u)/256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 padBf16(e, dfC0, M, 2560u, Mpad);
                 barrier(e);
-                // SwiGLU MLP
-                naxBf16(e, dfC0, L.gateProj, dfGate, M, 7680u, 2560u, Mpad);
-                naxBf16(e, dfC0, L.upProj, dfUp, M, 7680u, 2560u, Mpad);
+                // SwiGLU MLP (224 TOPS RHT-64 PC INT8 NAX!)
+                prepPC(e, dfC0, M, 2560u, Mpad);
+                naxPC(e, L.gateProjQ, dfGate, M, 7680u, 2560u, Mpad);
+                naxPC(e, L.upProjQ, dfUp, M, 7680u, 2560u, Mpad);
                 barrier(e);
                 uint32_t nmid = M * 7680u;
                 [e setComputePipelineState:gpu.pipelines.at("df_swiglu_bf16")];
@@ -284,7 +325,8 @@ struct DFlash2 {
                 [e dispatchThreadgroups:MTLSizeMake((nmid+255u)/256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 padBf16(e, dfMid, M, 7680u, Mpad);
                 barrier(e);
-                naxBf16(e, dfMid, L.downProj, dfUpd, M, 2560u, 7680u, Mpad);
+                prepPC(e, dfMid, M, 7680u, Mpad);
+                naxPC(e, L.downProjQ, dfUpd, M, 2560u, 7680u, Mpad);
                 barrier(e);
                 // mlp_conv finish + residual add
                 [e setComputePipelineState:gpu.pipelines.at("df_conv_finish_add")];
@@ -292,11 +334,12 @@ struct DFlash2 {
                 [e setBuffer:dfUpd offset:0 atIndex:1];
                 [e setBuffer:dfDyn offset:0 atIndex:2];
                 [e setBuffer:L.mconvBase.buf offset:L.mconvBase.off atIndex:3];
+                [e setBytes:&M length:4 atIndex:4];
                 [e dispatchThreadgroups:MTLSizeMake((M*2560u+255u)/256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 barrier(e);
             }
 
-            // 3. Final norm on all 8 rows -> project rows 0..7 through shared target lm_head -> argmax
+            // 3. Final norm on all M rows -> project through shared target lm_head -> argmax
             [e setComputePipelineState:gpu.pipelines.at("df_rmsnorm_bf16")];
             [e setBuffer:dfX offset:0 atIndex:0];
             [e setBuffer:finalNorm.buf offset:finalNorm.off atIndex:1];
@@ -365,10 +408,28 @@ struct DFlash2 {
             [cb commit];
             [cb waitUntilCompleted];
             if (cb.error) throw std::runtime_error(cb.error.localizedDescription.UTF8String);
-            // Draft tokens are rows 1..7 (positions pos0+1 .. pos0+7).
-            memcpy(outDraft, static_cast<const uint32_t *>(draftIds.contents) + 1u, 7u * 4u);
+            memcpy(outAll, static_cast<const uint32_t *>(draftIds.contents), M * 4u);
             return (cb.GPUEndTime - cb.GPUStartTime) * 1e6;
         }
+    }
+
+    // Convenience: draft blk-1 tokens (blk = 8 or 16; chained=true does 2-pass 8+8 for blk=16).
+    double draft(Ref targetEmbed, Weights &targetWeights, int headMode,
+                 unsigned anchorTok, unsigned pos0, uint32_t *outDraft, unsigned blk=8u, bool chained=false) {
+        constexpr uint32_t MASK = 248077u;
+        uint32_t seq[16], pred[16];
+        seq[0] = anchorTok;
+        for (unsigned i = 1; i < 16u; ++i) seq[i] = MASK;
+        if (blk == 16u && chained) {
+            double t1 = draftSeq(targetEmbed, targetWeights, headMode, seq, 8u, pos0, pred);
+            for (unsigned i = 0; i < 7u; ++i) { outDraft[i] = pred[i + 1u]; seq[i + 1u] = pred[i + 1u]; }
+            double t2 = draftSeq(targetEmbed, targetWeights, headMode, seq, 16u, pos0, pred);
+            for (unsigned i = 7u; i < 15u; ++i) outDraft[i] = pred[i + 1u];
+            return t1 + t2;
+        }
+        double t = draftSeq(targetEmbed, targetWeights, headMode, seq, blk, pos0, pred);
+        for (unsigned i = 0; i + 1u < blk; ++i) outDraft[i] = pred[i + 1u];
+        return t;
     }
 };
 } // namespace agnes

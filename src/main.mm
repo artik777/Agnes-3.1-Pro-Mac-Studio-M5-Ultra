@@ -142,9 +142,17 @@ struct Decoder {
         bool bypassed=false;
         auto t0=std::chrono::steady_clock::now();
         int headMode = (q8ModeVal == 1 || q8ModeVal == 3) ? q8ModeVal : 0;
+        const char *blkEnv = getenv("AGNES_DF_BLK");
+        unsigned maxBlk = 8u;
+        bool chained16 = false;
+        if (blkEnv) {
+            std::string bs(blkEnv);
+            if (bs == "16") maxBlk = 16u;
+            else if (bs == "16c") { maxBlk = 16u; chained16 = true; }
+        }
         while (emitted < limit) {
             if (!bypassed && steps >= 6 && emaAccept < 2.4) bypassed = true;
-            unsigned blk = (emaAccept < 2.6 && steps >= 3) ? 4u : 8u;
+            unsigned blk = (emaAccept < 2.6 && steps >= 3) ? 4u : maxBlk;
             if (bypassed || pos + blk > 2051u || limit - emitted <= 1u) {
                 step(anchor, HeadMode::Argmax);
                 anchor = argmaxToken();
@@ -153,16 +161,17 @@ struct Decoder {
                 if (anchor==248044 || anchor==248046) break;
                 continue;
             }
-            uint32_t draft7[7], targetNext[8];
-            draftUs += drafter->draft(table, weights, headMode, anchor, pos, draft7);
-            unsigned block[8] = {anchor, draft7[0], draft7[1], draft7[2], draft7[3], draft7[4], draft7[5], draft7[6]};
+            uint32_t draftToks[15], targetNext[16];
+            draftUs += drafter->draft(table, weights, headMode, anchor, pos, draftToks, blk == 4u ? 8u : blk, chained16 && blk == 16u);
+            unsigned block[16];
+            block[0] = anchor;
+            for (unsigned m = 1; m < blk; ++m) block[m] = draftToks[m - 1u];
             unsigned savedPrev = ple->prev, savedPrev2 = ple->prev2;
             verifyUs += prefiller->verifyBlock(layers, ple.get(), table, drafter->vs, drafter->taps,
                                                block, blk, pos, targetNext);
             unsigned k = 0;
-            while (k < blk - 1u && targetNext[k] == draft7[k]) ++k;
+            while (k < blk - 1u && targetNext[k] == draftToks[k]) ++k;
             unsigned accepted = k + 1u;
-            // Scale EMA up to 8-token equivalent when running M=4 so we switch back to M=8 as soon as code/JSON starts.
             double equiv = (blk == 4u && accepted == 4u) ? 5.0 : double(accepted);
             emaAccept = 0.7 * emaAccept + 0.3 * equiv;
             drafter->updateContext(pos, accepted);
@@ -179,7 +188,7 @@ struct Decoder {
             totalAccepted += accepted;
             bool stopped = false;
             for (unsigned m = 0; m < k && emitted < limit; ++m) {
-                unsigned tok = draft7[m];
+                unsigned tok = draftToks[m];
                 emit(tok); ++emitted;
                 if (tok==248044 || tok==248046) { stopped=true; break; }
             }
@@ -465,17 +474,40 @@ int main(int argc,char **argv) {
                             unsigned M=8;
                             for (auto &l : d.layers) {
                                 std::string ep=l->prefix+"mlp.experts.";
+                                if (l->q8Mode == 3) {
+                                    auto [wUp, scUp] = d.weights.q8Refs.at(ep+"gate_up_proj.__pc");
+                                    auto [wDn, scDn] = d.weights.q8Refs.at(ep+"down_proj.__pc");
+                                    if (up) {
+                                        d.prefiller->dispatch1D(e,"pf_pc_expert_up_grp",(80u*640u)/4u,128,
+                                            {wUp,scUp,d.prefiller->uniqIds,d.prefiller->uniqMask,d.prefiller->uniqSlots,d.prefiller->aI8,d.prefiller->aMeta,d.prefiller->mid});
+                                        d.prefiller->barrier(e);
+                                    }
+                                    if (dn) {
+                                        uint32_t mkpMid[3]={M*10u,640u,M*10u};
+                                        d.prefiller->dispatch1D(e,"pf_rht64_act_f32",M*10u,256,{d.prefiller->mid,d.prefiller->moeMidI8,d.prefiller->moeMidMeta},mkpMid,12);
+                                        d.prefiller->barrier(e);
+                                        d.prefiller->dispatch1D(e,"pf_pc_expert_down_par",(80u*2560u)/4u,128,
+                                            {wDn,scDn,d.prefiller->uniqIds,d.prefiller->uniqMask,d.prefiller->uniqSlots,d.prefiller->uniqProbs,d.prefiller->moeMidI8,d.prefiller->moeMidMeta,d.prefiller->downPart});
+                                        d.prefiller->barrier(e);
+                                        d.prefiller->dispatch1D(e,"pf_expert_down_reduce",(M*2560u+255u)/256u,256,
+                                            {d.prefiller->downPart,d.prefiller->uniqMask,d.prefiller->numUniq,d.prefiller->sharedGate,d.prefiller->moe,d.prefiller->h,d.prefiller->inj},&M,4);
+                                        d.prefiller->barrier(e);
+                                    }
+                                    continue;
+                                }
                                 Ref wUp=d.weights.refs.at(ep+"gate_up_proj");
                                 Ref sbUp=d.weights.refs.at(ep+"gate_up_proj.__sb");
                                 Ref wDn=d.weights.refs.at(ep+"down_proj");
                                 Ref sbDn=d.weights.refs.at(ep+"down_proj.__sb");
+                                std::string nUp = l->expFp16[0] ? "pf_expert_up_grp8half" : "pf_expert_up_grp8bfloat";
+                                std::string nDn = l->expFp16[1] ? "pf_expert_down_par8half" : "pf_expert_down_par8bfloat";
                                 if (up) {
-                                    d.prefiller->dispatch1D(e,"pf_expert_up_grp8bfloat",(80u*640u)/4u,128,
+                                    d.prefiller->dispatch1D(e,nUp.c_str(),(80u*640u)/4u,128,
                                         {wUp,sbUp,d.prefiller->uniqIds,d.prefiller->uniqMask,d.prefiller->uniqSlots,d.prefiller->x,d.prefiller->mid});
                                     d.prefiller->barrier(e);
                                 }
                                 if (dn) {
-                                    d.prefiller->dispatch1D(e,"pf_expert_down_par8bfloat",(80u*2560u)/4u,128,
+                                    d.prefiller->dispatch1D(e,nDn.c_str(),(80u*2560u)/4u,128,
                                         {wDn,sbDn,d.prefiller->uniqIds,d.prefiller->uniqMask,d.prefiller->uniqSlots,d.prefiller->uniqProbs,d.prefiller->mid,d.prefiller->downPart});
                                     d.prefiller->barrier(e);
                                     d.prefiller->dispatch1D(e,"pf_expert_down_reduce",(M*2560u+255u)/256u,256,

@@ -1396,6 +1396,57 @@ void expert_down_combine(device const uchar *w, device const Scale2 *sb,
     device const uchar *, device const T *, \
     device const uint *, device const float *, device const float *, \
     device const float *, device float *, device float *, device const float *, uint, uint);
+// Exact unquantized BF16 routed experts for flagship hybrid layers (L32..L55 in E8-N8-PRO -> 0.000% quant error!).
+[[kernel, max_total_threads_per_threadgroup(256)]]
+void expert_up16(device const bfloat *w, device const uint *ids, device const float *x,
+                 device float *out, ROW) {
+    uint id = ids[row / 640u], r = row % 640u;
+    ulong row_g = ulong(id) * 1280u + r, row_u = row_g + 640u;
+    device const float4 *x4 = (device const float4 *)x;
+    device const uint4 *wg8 = (device const uint4 *)(w + row_g * 2560u);
+    device const uint4 *wu8 = (device const uint4 *)(w + row_u * 2560u);
+    float4 ag = 0.f, au = 0.f;
+    #pragma clang loop unroll(full)
+    for (uint it = 0u; it < 10u; ++it) {
+        uint c = it * 32u + lane;
+        float4 xa = x4[c * 2u], xb = x4[c * 2u + 1u];
+        uint4 ug = wg8[c], uu = wu8[c];
+        ag = fma(bf4(ug.xy), xa, fma(bf4(ug.zw), xb, ag));
+        au = fma(bf4(uu.xy), xa, fma(bf4(uu.zw), xb, au));
+    }
+    float g = simd_sum((ag.x + ag.z) + (ag.y + ag.w));
+    float u = simd_sum((au.x + au.z) + (au.y + au.w));
+    if (!lane) out[row] = silu(g) * u;
+}
+
+[[kernel, max_total_threads_per_threadgroup(128)]]
+void expert_down16(device const bfloat *w, device const uint *ids, device const float *probs,
+                   device const float *mid, device const float *sharedGate, device float *moe,
+                   device float *h, device const float *inj, ROW) {
+    float acc = 0.f;
+    for (uint slot = 0u; slot < 10u; ++slot) {
+        uint id = ids[slot];
+        float p = probs[slot];
+        device const float4 *x4 = (device const float4 *)(mid + slot * 640u);
+        device const uint4 *w8 = (device const uint4 *)(w + (ulong(id) * 2560u + row) * 640u);
+        float4 e = 0.f;
+        for (uint c = lane; c < 80u; c += 32u) {
+            uint4 u = w8[c];
+            e = fma(bf4(u.xy), x4[c * 2u], fma(bf4(u.zw), x4[c * 2u + 1u], e));
+        }
+        acc = fma(p, (e.x + e.z) + (e.y + e.w), acc);
+    }
+    float total = simd_sum(acc);
+    if (!lane) {
+        float val = total + moe[row] * logistic(sharedGate[0]);
+        moe[row] = val;
+        h[row] += val * (2.f * logistic(inj[0] * 0.25f));
+        h[2560u + row] += val * (2.f * logistic(inj[1] * 0.25f));
+        h[5120u + row] += val * (2.f * logistic(inj[2] * 0.25f));
+        h[7680u + row] += val * (2.f * logistic(inj[3] * 0.25f));
+    }
+}
+
 SPEC_UP(6, bfloat2, "bfloat")
 SPEC_DN(6, bfloat2, "bfloat")
 SPEC_UP(8, bfloat2, "bfloat")

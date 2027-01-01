@@ -179,8 +179,8 @@ struct Weights {
         Pool &pool = aligned >= (256ull << 20) ? expertPool : densePool;
         if (!pool.slab || pool.used + aligned > pool.cap) {
             size_t cap = std::max(aligned, pool.chunk);
-            if (totalBytes + cap > (175ull << 30)) cap = aligned;
-            require(totalBytes + cap <= (175ull << 30), "Safety cap: GPU allocation would exceed 175 GiB");
+            if (totalBytes + cap > (215ull << 30)) cap = aligned;
+            require(totalBytes + cap <= (215ull << 30), "Safety cap: GPU allocation would exceed 215 GiB");
             pool.slab = [gpu.device newBufferWithLength:cap options:MTLResourceStorageModeShared];
             require(pool.slab != nil, "Cannot allocate weight slab");
             // Stripe 16 KiB pages across both M5 Ultra dies via 80-core GPU before CPU pread().
@@ -382,6 +382,43 @@ struct Weights {
         }
         refs.emplace(name, r);
         return r;
+    }
+    // On-load BF16 expert tensor -> RHT-64 Per-Channel signed int8 + float scale (for --q8-dense 3 on E8-N8-PRO!).
+    std::pair<Ref, Ref> getExpertPCFromBF16(const std::string &prefix, unsigned rows, unsigned width) {
+        std::string key = prefix + ".__pc";
+        if (auto it = q8Refs.find(key); it != q8Refs.end()) return it->second;
+        auto s = locate(prefix, @[@512, @(rows), @(width)], @"BF16");
+        uint32_t totalRows = 512u * rows;
+        Ref outQ = allocSlab(size_t(totalRows) * width);
+        Ref outSc = allocSlab(size_t(totalRows) * 4u);
+        // Chunk by 64 experts (~400 MB staging) to avoid huge staging spike!
+        constexpr unsigned chunkE = 64u;
+        size_t chunkBytes = size_t(chunkE) * rows * width * 2u;
+        if (!stageBuf || stageBuf.length < chunkBytes) {
+            stageBuf = [gpu.device newBufferWithLength:chunkBytes options:MTLResourceStorageModeShared];
+            require(stageBuf != nil, "Cannot allocate BF16 expert PC staging buffer");
+        }
+        auto *stg = static_cast<uint8_t *>(stageBuf.contents);
+        for (unsigned e0 = 0; e0 < 512u; e0 += chunkE) {
+            Span cs{s.path, s.offset + size_t(e0) * rows * width * 2u, chunkBytes};
+            readSpan(cs, stg);
+            @autoreleasepool {
+                auto cb = [gpu.queue commandBuffer];
+                auto e = [cb computeCommandEncoder];
+                uint32_t rg[2] = {chunkE * rows, width / 64u};
+                [e setComputePipelineState:gpu.pipelines.at("quantize_bf16_rht64_pc")];
+                [e setBuffer:stageBuf offset:0 atIndex:0];
+                [e setBuffer:outQ.buf offset:outQ.off + size_t(e0) * rows * width atIndex:1];
+                [e setBuffer:outSc.buf offset:outSc.off + size_t(e0) * rows * 4u atIndex:2];
+                [e setBytes:rg length:8 atIndex:3];
+                [e dispatchThreadgroups:MTLSizeMake(chunkE * rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [e endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                require(!cb.error, "GPU quantize_bf16_rht64_pc failed on expert: " + prefix);
+            }
+        }
+        auto pair = std::make_pair(outQ, outSc);
+        q8Refs.emplace(key, pair);
+        return pair;
     }
     // Repack Q8 expert G64 (w + sb) IN-PLACE into RHT-64 Per-Channel signed int8 + float scale[512*rows] (saves 8.8 GiB!).
     std::pair<Ref, Ref> getExpertPC(const std::string &prefix, unsigned rows, unsigned width, bool fp16) {

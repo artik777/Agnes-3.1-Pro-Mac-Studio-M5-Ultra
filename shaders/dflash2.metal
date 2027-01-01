@@ -31,13 +31,14 @@ void df_capture_tap(device const float *h, device bfloat *taps,
     taps[(ulong(m) * 5u + mt.y) * DF_H + d] = bfloat(mean);
 }
 
-// 2. Build 8-row draft block embedding: row 0 = anchor_tok, rows 1..7 = mask_tok (248077).
+// 2. Build M-row (8 or 16) draft block embedding from explicit token array seq[16].
 [[kernel, max_total_threads_per_threadgroup(256)]]
 void df_block_embed(device const bfloat *table, device bfloat *out,
-                    constant uint &anchor_tok, uint gid [[thread_position_in_grid]]) {
-    if (gid >= DF_BLOCK * DF_H) return;
+                    device const uint *seq, constant uint &M,
+                    uint gid [[thread_position_in_grid]]) {
+    if (gid >= M * DF_H) return;
     uint r = gid / DF_H, d = gid % DF_H;
-    uint tok = (r == 0u) ? anchor_tok : DF_MASK;
+    uint tok = seq[r];
     out[gid] = table[ulong(tok) * DF_H + d];
 }
 
@@ -76,11 +77,11 @@ void df_rmsnorm_bf16(device const bfloat *src, device const bfloat *w, device bf
     for (uint j = tid; j < 640u; j += 256u) o4[j] = bfloat4(float4(w4[j]) * float4(bfloat4(float4(x4[j]) * inv)));
 }
 
-// 4. Side-0 dynamic causal conv within 8-row block: y = conv0(x, dyn, base[0]).
+// 4. Side-0 dynamic causal conv within M-row block: y = conv0(x, dyn, base[0]).
 [[kernel, max_total_threads_per_threadgroup(256)]]
 void df_conv_prep(device const bfloat *x, device const float *dyn, device const bfloat *base,
-                  device bfloat *y, uint gid [[thread_position_in_grid]]) {
-    if (gid >= DF_BLOCK * DF_H) return;
+                  device bfloat *y, constant uint &M, uint gid [[thread_position_in_grid]]) {
+    if (gid >= M * DF_H) return;
     uint r = gid / DF_H, ch = gid % DF_H;
     uint g = ch >> 4;
     device const float *dr = dyn + ulong(r) * DF_DYN;
@@ -99,8 +100,8 @@ void df_conv_prep(device const bfloat *x, device const float *dyn, device const 
 // 5. Side-1 dynamic causal conv + residual add: res += conv1(upd, dyn, base[1]).
 [[kernel, max_total_threads_per_threadgroup(256)]]
 void df_conv_finish_add(device bfloat *res, device const float *upd, device const float *dyn,
-                        device const bfloat *base, uint gid [[thread_position_in_grid]]) {
-    if (gid >= DF_BLOCK * DF_H) return;
+                        device const bfloat *base, constant uint &M, uint gid [[thread_position_in_grid]]) {
+    if (gid >= M * DF_H) return;
     uint r = gid / DF_H, ch = gid % DF_H;
     uint g = ch >> 4;
     device const float *dr = dyn + ulong(r) * DF_DYN + DF_CONV_K * DF_GROUPS;
@@ -165,18 +166,19 @@ void df_qk_rope_kv(device const float *q_in, device const float *k_in, device co
     }
 }
 
-// 7. Non-causal sliding-window GQA attention for 8-row draft block (Grid: (32, 8), TG: 128).
+// 7. Non-causal sliding-window GQA attention for M-row (8 or 16) draft block (Grid: (32, M), TG: 128).
 [[kernel, max_total_threads_per_threadgroup(128)]]
 void df_attn(device const bfloat *q, device const bfloat *k_cache, device const bfloat *v_cache,
-             device bfloat *out, constant uint &pos0,
+             device bfloat *out, constant uint2 &pm, // {pos0, M}
              uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
              uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
     threadgroup float sm[4], sl[4], so[4][128];
     uint h = tg.x, r = tg.y;
     uint kvh = h >> 2;
+    uint pos0 = pm.x, M = pm.y;
     uint p = pos0 + r;
     uint lo = (p + 1u > DF_WIN) ? (p + 1u - DF_WIN) : 0u;
-    uint hi = pos0 + DF_BLOCK;
+    uint hi = pos0 + M;
     float sm_scale = rsqrt(float(DF_HDIM));
     device const bfloat4 *qp = (device const bfloat4 *)(q + (ulong(r) * DF_HEADS + h) * DF_HDIM);
     float4 qv = float4(qp[lane]) * sm_scale;

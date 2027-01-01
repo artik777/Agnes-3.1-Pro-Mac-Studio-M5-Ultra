@@ -184,19 +184,34 @@ struct DecoderLayer {
         std::string p = prefix+"mlp.experts."+(down ? "down_proj" : "gate_up_proj");
         unsigned rows = down ? 2560 : 1280, width = down ? 640 : 2560;
         auto desc = weights.index.at(p).desc;
-        unsigned bits = [desc[@"shape"] isEqual:@[@512,@(rows),@(width/4)]] ? 8 : 6;
-        auto meta = weights.index.at(p+".scales").desc;
-        bool fp16 = bits==8 && [meta[@"dtype"] isEqual:@"F16"];
+        bool isBf16 = [desc[@"dtype"] isEqual:@"BF16"];
+        unsigned bits = isBf16 ? 16 : ([desc[@"shape"] isEqual:@[@512,@(rows),@(width/4)]] ? 8 : 6);
+        bool fp16 = false;
+        if (!isBf16) {
+            auto meta = weights.index.at(p+".scales").desc;
+            fp16 = bits==8 && [meta[@"dtype"] isEqual:@"F16"];
+        }
         expBits[down ? 1 : 0] = bits;
         expFp16[down ? 1 : 0] = fp16;
-        if (q8Mode == 3 && bits == 8u) {
-            auto [w, sc] = weights.getExpertPC(p, rows, width, fp16);
+        if (q8Mode == 3 && (bits == 8u || bits == 16u)) {
+            auto [w, sc] = (bits == 16u)
+                ? weights.getExpertPCFromBF16(p, rows, width)
+                : weights.getExpertPC(p, rows, width, fp16);
             if (down) {
                 gpu.dispatch("rht64_act10",10,256,{ws.mid,ws.midI8,ws.midSc});
                 gpu.barrier();
                 gpu.dispatch("pc_expert_down_combine",2560/4,128,{w,sc,ids,probs,ws.midI8,ws.midSc,ws.sharedGate,moe,h,ws.injection});
             } else {
                 gpu.dispatch("pc_expert_up",6400/8,256,{w,sc,ids,ws.actI8,ws.actSc,ws.mid});
+            }
+            return;
+        }
+        if (bits == 16u) {
+            auto w = weights.getRef(p, @[@512, @(rows), @(width)]);
+            if (down) {
+                gpu.dispatch("expert_down16",2560/4,128,{w,ids,probs,ws.mid,ws.sharedGate,moe,h,ws.injection});
+            } else {
+                gpu.dispatch("expert_up16",6400/8,256,{w,ids,ws.x,ws.mid});
             }
             return;
         }

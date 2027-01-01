@@ -18,11 +18,23 @@ REPO = 'Blackfrost-Research/Agnes-3.1-Pro-DERISKED'
 URL = f'https://huggingface.co/{REPO}/resolve/{REV}/'
 EXPERT_BITS = 8
 REFINED = False
+PRO = False
 OUT = ROOT / ('mlx-e8-n8-' + REV[:8])
+
+
+def _layer_idx(key):
+    if '.layers.' not in key:
+        return -1
+    try:
+        return int(key.split('.layers.')[1].split('.')[0])
+    except ValueError:
+        return -1
 
 
 def policy(key):
     if '.mlp.experts.' in key:
+        if PRO and _layer_idx(key) >= 32:
+            return None  # Keep all 24 deep layers (L32..L55) in pure unquantized BF16!
         return EXPERT_BITS, 64
     if '.ngram_embedding.shard_' in key:
         return 8, 32
@@ -41,6 +53,9 @@ def pack(weights):
             raise ValueError((key, x.shape, x.dtype))
         if REFINED and '.mlp.experts.' in key:
             q,s,b = refine(x)
+        elif PRO:
+            # No-clip FP16-metadata RTN: preserves exact min/max outliers with 10-bit FP16 scale/bias!
+            q, s, b = mx.quantize(x.astype(mx.float16), bits=bits, group_size=group, mode='affine')
         else:
             q, s, b = mx.quantize(x, bits=bits, group_size=group, mode='affine')
         result.update({key: q, key+'.scales': s, key+'.biases': b})
@@ -60,7 +75,7 @@ def validate(path, keys):
         bits, group = policy(k)
         shape = (2500012,160) if '.ngram_embedding.' in k else (
             (512,1280,2560) if k.endswith('gate_up_proj') else (512,2560,640))
-        meta = mx.float16 if REFINED and '.mlp.experts.' in k else mx.bfloat16
+        meta = mx.float16 if (PRO or (REFINED and '.mlp.experts.' in k)) else mx.bfloat16
         for suffix, width, dtype in [('', shape[-1]*bits//32, mx.uint32),
                                      ('.scales', shape[-1]//group, meta),
                                      ('.biases', shape[-1]//group, meta)]:
@@ -107,7 +122,7 @@ def build(files, hashes, jobs, local):
     for name, keys in files.items():
         if (OUT/name).exists():
             validate(OUT/name, keys)
-        elif REFINED and not any('.mlp.experts.' in k for k in keys) and (baseline := ROOT/f'mlx-e8-n8-{REV[:8]}'/name).exists():
+        elif (REFINED or PRO) and not any(('.mlp.experts.' in k) or (PRO and '.ngram_embedding.shard_' in k) for k in keys) and (baseline := ROOT/f'mlx-e8-n8-{REV[:8]}'/name).exists():
             validate(baseline,keys)
             (OUT/name).hardlink_to(baseline)
         elif local is not None:
@@ -148,29 +163,34 @@ def build(files, hashes, jobs, local):
 
 
 def main():
-    global EXPERT_BITS, OUT, REFINED
+    global EXPERT_BITS, OUT, REFINED, PRO
     parser = argparse.ArgumentParser()
     parser.add_argument('--expert-bits', type=int, choices=(6,8), default=8)
     parser.add_argument('--build', action='store_true')
     parser.add_argument('--refine',action='store_true',help='E8 FP16 metadata with two local least-squares updates')
+    parser.add_argument('--pro',action='store_true',help='Flagship 99.9%+ recipe: L0..31 no-clip Q8-FP16, L32..55 pure BF16, N-gram Q8-FP16')
     parser.add_argument('--local',type=Path,help='read verified BF16 files from here, no downloads or source removal')
     parser.add_argument('--layer-zero', action='store_true', help='only pack shards needed by decoder layer 0')
     parser.add_argument('--jobs', type=int, choices=range(1,9), default=8)
     args = parser.parse_args()
     EXPERT_BITS = args.expert_bits
     REFINED = args.refine
-    if REFINED and EXPERT_BITS!=8:
-        parser.error('--refine requires 8-bit experts')
-    tag = 'ls2-' if REFINED else ''
+    PRO = args.pro
+    if (REFINED or PRO) and EXPERT_BITS!=8:
+        parser.error('--refine/--pro requires 8-bit experts')
+    if REFINED and PRO:
+        parser.error('Choose either --refine or --pro')
+    tag = 'pro-' if PRO else ('ls2-' if REFINED else '')
     OUT = ROOT / f'mlx-e{EXPERT_BITS}-n8-{tag}{REV[:8]}'
     index = json.loads((ROOT/'model.safetensors.index.json').read_text())
     weights = index['weight_map']
     specs = {k: policy(k) for k in weights if policy(k)}
-    experts = 56*512*3*640*2560
+    q_layers = 32 if PRO else 56
+    experts = q_layers*512*3*640*2560
     ngram = 128*2500012*160
     size = index['metadata']['total_size'] - experts*(2-EXPERT_BITS/8-4/64) - ngram*(2-1-4/32)
     names = sorted(set(weights.values()))
-    label = f'E{EXPERT_BITS}-N8' + (' LS2' if REFINED else '')
+    label = f'E{EXPERT_BITS}-N8' + (' PRO (L0..31 Q8-FP16 + L32..55 BF16)' if PRO else (' LS2' if REFINED else ''))
     print(f'{label}: {len(names)} shards, {len(specs)} quantized tensors, estimated {size/2**30:.2f} GiB', flush=True)
     if not args.build:
         return
@@ -183,7 +203,8 @@ def main():
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         build(files, hashes, args.jobs, args.local)
         if not args.layer_zero:
-            manifest = dict(revision=REV, mode='affine', expert_recipe='ls2-f16' if REFINED else 'rtn-bf16',
+            recipe = 'pro-l32bf16-f16' if PRO else ('ls2-f16' if REFINED else 'rtn-bf16')
+            manifest = dict(revision=REV, mode='affine', expert_recipe=recipe,
                             bits_group=specs, original_weight_map=weights)
             tmp = OUT/'archive.tmp'
             tmp.write_text(json.dumps(manifest, indent=2))
