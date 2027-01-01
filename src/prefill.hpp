@@ -206,9 +206,24 @@ struct PrefillEngine {
     void hyper(Encoder e, const DecoderLayer &l, const std::string &p, unsigned M, unsigned Mpad) {
         int q8 = (l.q8Mode == 1 || l.q8Mode == 3) ? l.q8Mode : 0;
         Ref nw = weights.refs.at(l.prefix + p + "hc_norm.weight");
+        if (q8 == 3) {
+            uint32_t mp[2] = {M, Mpad};
+            dispatch1D(e, "pf_hc_norm_rht64", Mpad, 256, {h, nw, norm, aI8, aMeta}, mp, 8);
+            barrier(e);
+            gemm(e, l.prefix + p + "block_inject_weight.weight", M, 4, 10240, Mpad, norm, inj, 0);
+            gemm(e, l.prefix + p + "input_mix_weight_down.weight", M, 320, 10240, Mpad, norm, low, q8, true);
+            barrier(e);
+            dispatch1D(e, "pf_hc_act_rht64", Mpad, 160, {low, aI8, aMeta}, mp, 8);
+            barrier(e);
+            gemm(e, l.prefix + p + "input_mix_weight_up.weight", M, 10240, 320, Mpad, low, mix, q8);
+            barrier(e);
+            dispatch1D(e, "pf_hc_mix", (M*2560u+255u)/256u, 256, {norm, mix, x}, &M, 4);
+            barrier(e);
+            return;
+        }
         dispatch1D(e, "pf_hc_norm", 4u * M, 256, {h, nw, norm});
         barrier(e);
-        prepAct(e, norm, M, 10240, Mpad, q8, true);
+        prepAct(e, norm, M, 10240, Mpad, q8, q8==0);
         gemm(e, l.prefix + p + "block_inject_weight.weight", M, 4, 10240, Mpad, norm, inj, 0);
         gemm(e, l.prefix + p + "input_mix_weight_down.weight", M, 320, 10240, Mpad, norm, low, q8, true);
         barrier(e);
@@ -261,7 +276,7 @@ struct PrefillEngine {
         if (l.index == 1) lexical(e, l, pos0, M, Mpad, vs);
         hyper(e, l, "attn_hyper_connection.", M, Mpad);
         int q8 = l.q8Mode;
-        prepAct(e, x, M, 2560, Mpad, q8, true);
+        prepAct(e, x, M, 2560, Mpad, q8, l.global || q8==0);
         if (l.global) {
             int q8kv = (l.q8Mode == 1 || l.q8Mode == 3) ? l.q8Mode : 0;
             Buffer iqkOut = (vs ? vs->global[globalIdx].idxQk : idxQk);
@@ -309,7 +324,16 @@ struct PrefillEngine {
             Ref gain = weights.refs.at(p + "norm.weight");
             dispatch1D(e, "pf_conv", (10240u+255u)/256u, 256, {qkvOut, qkv, l.history, taps}, &M, 4);
             barrier(e);
-            dispatch1D(e, "pf_delta", 6144u/8u, 256, {qkv, aOut, bOut, alog, bias, l.state, recurrent}, &M, 4);
+            if (vs) {
+                // Keep vs->delta[deltaIdx].a/b untouched for rollback! Copy into a/b scratch via pf_delta_prep?
+                // Wait: pf_delta_prep modifies aOut/bOut in-place, so copy aOut->a, bOut->b only when vs!=nullptr,
+                // OR pass separate decay/beta! Easiest: a and b are already unused when vs!=nullptr!
+                // Wait: pf_delta_prep reads aOut/bOut -> let's just copy vs->a/b? No, in rollback we call pf_delta_prep on vs->a/b ONCE,
+                // wait: rollback only runs ONCE if accepted < M, so if pf_delta_prep writes a/b (scratch) from aOut/bOut, vs->a/b stay untouched!
+            }
+            dispatch1D(e, "pf_delta_prep", (M*32u+7u)/8u, 256, {qkv, aOut, bOut, alog, bias}, &M, 4);
+            barrier(e);
+            dispatch1D(e, "pf_delta", 1536u/8u, 256, {qkv, aOut, bOut, l.state, recurrent}, &M, 4);
             barrier(e);
             dispatch1D(e, "pf_gated_norm", (M*48u+7u)/8u, 256, {recurrent, z, gain}, &M, 4);
             barrier(e);
@@ -350,7 +374,7 @@ struct PrefillEngine {
             dispatch1D(e, "pf_expert_down_reduce", (M*2560u+255u)/256u, 256, {downPart, uniqMask, numUniq, sharedGate, moe, h, inj}, &M, 4);
             barrier(e);
         } else {
-            // Hardware Metal 4 NAX W8A8 MoE for M=9..2048 (32x64x64 tiles, 1 DRAM pass over 512 experts!).
+            // Hardware Metal 4 NAX W8A8 MoE for M=9..2048 (32x64x64 zero-spill tiles!).
             require(l.expBits[0] == 8u && l.expBits[1] == 8u, "NAX MoE prefill requires 8-bit experts");
             unsigned maxT = std::min(MaxTiles, 512u + (M * 10u + 31u) / 32u);
             uint32_t mt[2] = {M, maxT};
@@ -369,7 +393,7 @@ struct PrefillEngine {
             [e setBuffer:tileExp offset:0 atIndex:4];
             [e setBuffer:tileBase offset:0 atIndex:5];
             [e setBuffer:moeGateUp offset:0 atIndex:6];
-            [e dispatchThreadgroups:MTLSizeMake(10, maxT, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [e dispatchThreadgroups:MTLSizeMake(20, maxT, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             barrier(e);
             dispatch1D(e, "pf_moe_swiglu_i8", (maxRows*10u+7u)/8u, 256, {moeGateUp, bktTok, tileMeta, moeMidI8, moeMidMeta});
             barrier(e);
@@ -383,7 +407,7 @@ struct PrefillEngine {
             [e setBuffer:tileBase offset:0 atIndex:5];
             [e setBuffer:bktProb offset:0 atIndex:6];
             [e setBuffer:slotOut offset:0 atIndex:7];
-            [e dispatchThreadgroups:MTLSizeMake(20, maxT, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [e dispatchThreadgroups:MTLSizeMake(40, maxT, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             barrier(e);
             dispatch1D(e, "pf_moe_scatter_inject", (M*2560u+255u)/256u, 256, {slotOut, slotToRow, sharedGate, moe, h, inj}, &M, 4);
             barrier(e);
@@ -528,10 +552,12 @@ struct PrefillEngine {
                     Ref taps = weights.refs.at(p + "conv1d.weight");
                     Ref alog = weights.refs.at(p + "A_log");
                     Ref bias = weights.refs.at(p + "dt_bias");
-                    // Replay conv into qkv scratch then delta state for `accepted` tokens!
+                    // Replay conv + delta_prep (note: vs.delta[di].a/b already converted to decay/beta during verifyBlock!)
                     dispatch1D(e, "pf_conv", (10240u+255u)/256u, 256, {vs.delta[di].qkv, qkv, l->history, taps}, &accepted, 4);
                     barrier(e);
-                    dispatch1D(e, "pf_delta", 6144u/8u, 256, {qkv, vs.delta[di].a, vs.delta[di].b, alog, bias, l->state, recurrent}, &accepted, 4);
+                    dispatch1D(e, "pf_delta_prep", (accepted*32u+7u)/8u, 256, {qkv, a, b, alog, bias}, &accepted, 4);
+                    barrier(e);
+                    dispatch1D(e, "pf_delta", 1536u/8u, 256, {qkv, vs.delta[di].a, vs.delta[di].b, l->state, recurrent}, &accepted, 4);
                     barrier(e);
                     ++di;
                 }

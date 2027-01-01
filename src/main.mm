@@ -340,7 +340,7 @@ int main(int argc,char **argv) {
                     else{ auto p=l->prefix+"linear_attn."; pf.gemm(e,p+"in_proj_qkv.weight",M,10240,2560,Mpad,pf.x,pf.qkv,q8); pf.gemm(e,p+"in_proj_z.weight",M,6144,2560,Mpad,pf.x,pf.z,q8); pf.barrier(e); pf.prepAct(e,pf.recurrent,M,6144,Mpad,q8,q8==0); pf.gemm(e,p+"out_proj.weight",M,2560,6144,Mpad,pf.recurrent,pf.attn,q8); }
                     pf.barrier(e);
                 }});
-                double t_dl = run([&](Encoder e){ for(auto &l:d.layers) if(!l->global){ auto p=l->prefix+"linear_attn."; pf.dispatch1D(e,"pf_conv",(10240u+255u)/256u,256,{pf.qkv,pf.qkv,l->history,d.weights.refs.at(p+"conv1d.weight")},&M,4); pf.barrier(e); pf.dispatch1D(e,"pf_delta",6144u/8u,256,{pf.qkv,pf.a,pf.b,d.weights.refs.at(p+"A_log"),d.weights.refs.at(p+"dt_bias"),l->state,pf.recurrent},&M,4); pf.barrier(e); }});
+                double t_dl = run([&](Encoder e){ for(auto &l:d.layers) if(!l->global){ auto p=l->prefix+"linear_attn."; pf.dispatch1D(e,"pf_conv",(10240u+255u)/256u,256,{pf.qkv,pf.qkv,l->history,d.weights.refs.at(p+"conv1d.weight")},&M,4); pf.barrier(e); pf.dispatch1D(e,"pf_delta_prep",(M*32u+7u)/8u,256,{pf.qkv,pf.a,pf.b,d.weights.refs.at(p+"A_log"),d.weights.refs.at(p+"dt_bias")},&M,4); pf.barrier(e); pf.dispatch1D(e,"pf_delta",1536u/8u,256,{pf.qkv,pf.a,pf.b,l->state,pf.recurrent},&M,4); pf.barrier(e); }});
                 double t_ga = run([&](Encoder e){ uint32_t pm[2]={0,M}; for(auto &l:d.layers) if(l->global){
                     [e setComputePipelineState:d.gpu.pipelines.at("pf_global_attn_nax")];
                     [e setBuffer:pf.qg offset:0 atIndex:0]; [e setBuffer:pf.qBf16 offset:0 atIndex:1];
@@ -361,13 +361,13 @@ int main(int argc,char **argv) {
                     [e setBuffer:pf.moeAI8 offset:0 atIndex:0]; [e setBuffer:pf.moeAMeta offset:0 atIndex:1];
                     [e setBuffer:wUp.buf offset:wUp.off atIndex:2]; [e setBuffer:sbUp.buf offset:sbUp.off atIndex:3];
                     [e setBuffer:pf.tileExp offset:0 atIndex:4]; [e setBuffer:pf.tileBase offset:0 atIndex:5]; [e setBuffer:pf.moeGateUp offset:0 atIndex:6];
-                    [e dispatchThreadgroups:MTLSizeMake(10,maxT,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)]; pf.barrier(e);
+                    [e dispatchThreadgroups:MTLSizeMake(20,maxT,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)]; pf.barrier(e);
                     pf.dispatch1D(e,"pf_moe_swiglu_i8",(maxRows*10u+7u)/8u,256,{pf.moeGateUp,pf.bktTok,pf.tileMeta,pf.moeMidI8,pf.moeMidMeta}); pf.barrier(e);
                     [e setComputePipelineState:d.gpu.pipelines.at("pf_expert_down_nax8bfloat")];
                     [e setBuffer:pf.moeMidI8 offset:0 atIndex:0]; [e setBuffer:pf.moeMidMeta offset:0 atIndex:1];
                     [e setBuffer:wDn.buf offset:wDn.off atIndex:2]; [e setBuffer:sbDn.buf offset:sbDn.off atIndex:3];
                     [e setBuffer:pf.tileExp offset:0 atIndex:4]; [e setBuffer:pf.tileBase offset:0 atIndex:5]; [e setBuffer:pf.bktProb offset:0 atIndex:6]; [e setBuffer:pf.slotOut offset:0 atIndex:7];
-                    [e dispatchThreadgroups:MTLSizeMake(20,maxT,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)]; pf.barrier(e);
+                    [e dispatchThreadgroups:MTLSizeMake(40,maxT,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)]; pf.barrier(e);
                     pf.dispatch1D(e,"pf_moe_scatter_inject",(M*2560u+255u)/256u,256,{pf.slotOut,pf.slotToRow,pf.sharedGate,pf.moe,pf.h,pf.inj},&M,4); pf.barrier(e);
                 }});
                 double s = 56.0/depth/1e3;
@@ -492,7 +492,9 @@ int main(int argc,char **argv) {
                                 auto p=l->prefix+"linear_attn.";
                                 d.prefiller->dispatch1D(e,"pf_conv",(10240u+255u)/256u,256,{d.prefiller->qkv,d.prefiller->qkv,l->history,d.weights.refs.at(p+"conv1d.weight")},&M,4);
                                 d.prefiller->barrier(e);
-                                d.prefiller->dispatch1D(e,"pf_delta",6144u/8u,256,{d.prefiller->qkv,d.prefiller->a,d.prefiller->b,d.weights.refs.at(p+"A_log"),d.weights.refs.at(p+"dt_bias"),l->state,d.prefiller->recurrent},&M,4);
+                                d.prefiller->dispatch1D(e,"pf_delta_prep",(M*32u+7u)/8u,256,{d.prefiller->qkv,d.prefiller->a,d.prefiller->b,d.weights.refs.at(p+"A_log"),d.weights.refs.at(p+"dt_bias")},&M,4);
+                                d.prefiller->barrier(e);
+                                d.prefiller->dispatch1D(e,"pf_delta",1536u/8u,256,{d.prefiller->qkv,d.prefiller->a,d.prefiller->b,l->state,d.prefiller->recurrent},&M,4);
                                 d.prefiller->barrier(e);
                             }
                         }});
