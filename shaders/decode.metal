@@ -435,7 +435,7 @@ void interleave_sb(device const ushort *s, device const ushort *b, device ushort
     }
 }
 
-// On-load BF16 -> centered signed int8 Q8 G64 with LS1 refinement & group-major half2 {scale, bias+128*scale}.
+// On-load BF16 -> centered signed int8 Q8 G64 (no-clip FP16 min/max RTN, preserves extreme outliers!).
 // Group-major metadata [G, rows] is 100% coalesced for BOTH 1-token decode and Metal 4 NAX W8A8!
 [[kernel, max_total_threads_per_threadgroup(256)]]
 void quantize_bf16_q8(device const bfloat2 *src, device char *dst_q, device half2 *dst_sb,
@@ -454,29 +454,6 @@ void quantize_bf16_q8(device const bfloat2 *src, device char *dst_q, device half
     float inv = fs > 0.f ? 1.f / fs : 0.f;
     float q0 = clamp(rint((v.x - fb) * inv), 0.f, 255.f);
     float q1 = clamp(rint((v.y - fb) * inv), 0.f, 255.f);
-    float e0 = (q0 * fs + fb) - v.x, e1 = (q1 * fs + fb) - v.y;
-    float best_mse = simd_sum(e0 * e0 + e1 * e1);
-    float mx = simd_sum(v.x + v.y) * (1.f / 64.f);
-    float mq = simd_sum(q0 + q1) * (1.f / 64.f);
-    float dq0 = q0 - mq, dq1 = q1 - mq;
-    float vq = simd_sum(dq0 * dq0 + dq1 * dq1);
-    float cov = simd_sum(dq0 * (v.x - mx) + dq1 * (v.y - mx));
-    if (vq > 0.f) {
-        half n_sc = half(cov / vq);
-        float nfs = float(n_sc);
-        half n_bi = half(mx - nfs * mq);
-        float nfb = float(n_bi);
-        if (nfs > 0.f && isfinite(nfs) && isfinite(nfb)) {
-            float ninv = 1.f / nfs;
-            float nq0 = clamp(rint((v.x - nfb) * ninv), 0.f, 255.f);
-            float nq1 = clamp(rint((v.y - nfb) * ninv), 0.f, 255.f);
-            float ne0 = (nq0 * nfs + nfb) - v.x, ne1 = (nq1 * nfs + nfb) - v.y;
-            float nmse = simd_sum(ne0 * ne0 + ne1 * ne1);
-            if (nmse < best_mse) {
-                h_sc = n_sc; h_bi = n_bi; q0 = nq0; q1 = nq1;
-            }
-        }
-    }
     uint ob = row * 64u + lane * 2u;
     dst_q[ob]      = char(int(q0) - 128);
     dst_q[ob + 1u] = char(int(q1) - 128);

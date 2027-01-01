@@ -1597,7 +1597,7 @@ void pf_pc_expert_down_par(device const char *w, device const float *wsc,
             d += i8_dot4_pf(wv1.x, xv1.x) + i8_dot4_pf(wv1.y, xv1.y) + i8_dot4_pf(wv1.z, xv1.z) + i8_dot4_pf(wv1.w, xv1.w);
         }
         float s = float(simd_sum(d)) * ws * midSc[m0 * 10u + slot];
-        if (!lane) downPart[(ulong(u) * 16u + m0) * 2560u + r] = uniqProbs[u * 16u + m0] * s;
+        if (!lane) downPart[(ulong(m0) * 10u + slot) * 2560u + r] = uniqProbs[u * 16u + m0] * s;
         return;
     }
     if (cnt == 2u) {
@@ -1616,8 +1616,8 @@ void pf_pc_expert_down_par(device const char *w, device const float *wsc,
         float s0 = float(simd_sum(d0)) * ws * midSc[m0 * 10u + sl0];
         float s1 = float(simd_sum(d1)) * ws * midSc[m1 * 10u + sl1];
         if (!lane) {
-            downPart[(ulong(u) * 16u + m0) * 2560u + r] = uniqProbs[u * 16u + m0] * s0;
-            downPart[(ulong(u) * 16u + m1) * 2560u + r] = uniqProbs[u * 16u + m1] * s1;
+            downPart[(ulong(m0) * 10u + sl0) * 2560u + r] = uniqProbs[u * 16u + m0] * s0;
+            downPart[(ulong(m1) * 10u + sl1) * 2560u + r] = uniqProbs[u * 16u + m1] * s1;
         }
         return;
     }
@@ -1640,7 +1640,7 @@ void pf_pc_expert_down_par(device const char *w, device const float *wsc,
         uint m = ctz(mm); mm &= mm - 1u;
         uint slot = uniqSlots[u * 16u + m];
         float s = float(simd_sum(acc[m])) * ws * midSc[m * 10u + slot];
-        if (!lane) downPart[(ulong(u) * 16u + m) * 2560u + r] = uniqProbs[u * 16u + m] * s;
+        if (!lane) downPart[(ulong(m) * 10u + slot) * 2560u + r] = uniqProbs[u * 16u + m] * s;
     }
 }
 
@@ -2030,7 +2030,7 @@ void pf_expert_down_par(device const uchar *w, device const Scale2 *sb,
                          sc1.x, fma((ys4.x+ys4.z)+(ys4.y+ys4.w), sc1.y, a0));
             }
             float s = simd_sum(a0);
-            if (!lane) downPart[(ulong(u) * 16u + m0) * 2560u + r] = uniqProbs[u * 16u + m0] * s;
+            if (!lane) downPart[(ulong(m0) * 10u + slot) * 2560u + r] = uniqProbs[u * 16u + m0] * s;
             return;
         }
         if (cnt == 2u) {
@@ -2060,8 +2060,8 @@ void pf_expert_down_par(device const uchar *w, device const Scale2 *sb,
             }
             float s0 = simd_sum(a0), s1 = simd_sum(a1);
             if (!lane) {
-                downPart[(ulong(u) * 16u + m0) * 2560u + r] = uniqProbs[u * 16u + m0] * s0;
-                downPart[(ulong(u) * 16u + m1) * 2560u + r] = uniqProbs[u * 16u + m1] * s1;
+                downPart[(ulong(m0) * 10u + sl0) * 2560u + r] = uniqProbs[u * 16u + m0] * s0;
+                downPart[(ulong(m1) * 10u + sl1) * 2560u + r] = uniqProbs[u * 16u + m1] * s1;
             }
             return;
         }
@@ -2093,8 +2093,9 @@ void pf_expert_down_par(device const uchar *w, device const Scale2 *sb,
         mm = mask;
         while (mm) {
             uint m = ctz(mm); mm &= mm - 1u;
+            uint slot = uniqSlots[u * 16u + m];
             float s = simd_sum(acc[m]);
-            if (!lane) downPart[(ulong(u) * 16u + m) * 2560u + r] = uniqProbs[u * 16u + m] * s;
+            if (!lane) downPart[(ulong(m) * 10u + slot) * 2560u + r] = uniqProbs[u * 16u + m] * s;
         }
     } else {
         float acc[16] = {0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f};
@@ -2115,25 +2116,26 @@ void pf_expert_down_par(device const uchar *w, device const Scale2 *sb,
         uint mm = mask;
         while (mm) {
             uint m = ctz(mm); mm &= mm - 1u;
+            uint slot = uniqSlots[u * 16u + m];
             float s = simd_sum(acc[m]);
-            if (!lane) downPart[(ulong(u) * 16u + m) * 2560u + r] = uniqProbs[u * 16u + m] * s;
+            if (!lane) downPart[(ulong(m) * 10u + slot) * 2560u + r] = uniqProbs[u * 16u + m] * s;
         }
     }
 }
 
-// Fast SLC reduction of downPart + shared expert + 4-stream inject (M*2560 threads, M <= 16).
+// Ultra-fast L2-resident 10-slot reduction of compact downPart[M, 10, 2560] (800 KB!) + shared expert + 4-stream inject!
 [[kernel, max_total_threads_per_threadgroup(256)]]
 void pf_expert_down_reduce(device const float *downPart, device const uint *uniqMask,
                            device const uint *numUniq, device const float *sharedGate,
                            device const float *moe, device float *h, device const float *inj,
                            constant uint &M, IDX) {
+    (void)uniqMask; (void)numUniq;
     if (i >= M * 2560u) return;
     uint m = i / 2560u, r = i % 2560u;
-    uint nu = numUniq[0], bit = 1u << m;
     float sum = moe[i] * logistic(sharedGate[m]);
-    for (uint u = 0u; u < nu; ++u) {
-        if (uniqMask[u] & bit) sum += downPart[(ulong(u) * 16u + m) * 2560u + r];
-    }
+    device const float *dp = downPart + ulong(m) * 25600u + r;
+    #pragma clang loop unroll(full)
+    for (uint s = 0u; s < 10u; ++s) sum += dp[s * 2560u];
     device float *hm = h + ulong(m) * 10240u;
     device const float *im = inj + m * 4u;
     hm[r]         += sum * (2.f * logistic(im[0] * 0.25f));
@@ -2413,7 +2415,7 @@ void pf_expert_down_par16(device const bfloat *w,
             a0 = fma(float4(as_type<bfloat4>(u0.xy)), xm[c*2u], fma(float4(as_type<bfloat4>(u0.zw)), xm[c*2u+1u], a0));
         }
         float s = simd_sum((a0.x+a0.z)+(a0.y+a0.w));
-        if (!lane) downPart[(ulong(u) * 16u + m0) * 2560u + r] = uniqProbs[u * 16u + m0] * s;
+        if (!lane) downPart[(ulong(m0) * 10u + slot) * 2560u + r] = uniqProbs[u * 16u + m0] * s;
         return;
     }
     float acc[16] = {0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f};
@@ -2431,8 +2433,9 @@ void pf_expert_down_par16(device const bfloat *w,
     uint mm = mask;
     while (mm) {
         uint m = ctz(mm); mm &= mm - 1u;
+        uint slot = uniqSlots[u * 16u + m];
         float s = simd_sum(acc[m]);
-        if (!lane) downPart[(ulong(u) * 16u + m) * 2560u + r] = uniqProbs[u * 16u + m] * s;
+        if (!lane) downPart[(ulong(m) * 10u + slot) * 2560u + r] = uniqProbs[u * 16u + m] * s;
     }
 }
 

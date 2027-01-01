@@ -136,16 +136,16 @@ The loader streams non-N-gram GPU tensors directly into two contiguous `MTLResou
 |---|---:|---:|---:|---:|---:|
 | **`E8-N8-PRO` (24L BF16, `--q8-dense 0`)** | `205 GiB` | **`0.004235`** | **`0.023408`** | **`99.5774%`** | **`32/32`** |
 | **`E8-N8 RTN-FP16` (`--q8-dense 0`, default archive)** | `149 GiB` | **`0.005530`** | **`0.035362`** | **`99.4486%`** | **`31/32`** |
-| **`E8-N8 RTN-FP16` (`--q8-dense 1`, daily driver)** | **`135 GiB`** | **`0.007302`** | `0.098605` | **`99.2725%`** | **`31/32`** |
+| **`E8-N8 RTN-FP16` (`--q8-dense 1`, daily driver, no-clip dense)** | **`135 GiB`** | **`0.005926`** | **`0.044406`** | **`99.4091%`** | **`32/32`** |
 | **`E8-N8 RTN-FP16` (`--q8-dense 3`, 4.3K prefill)** | **`135 GiB`** | `0.015833` | `0.156344` | `98.4292%` | **`31/32`** |
 | `E8-N8 RTN-BF16` (`--q8-dense 0`, initial baseline) | `149 GiB` | `0.005757` | `0.063324` | `99.4260%` | `31/32` |
 | `E8-N8 LS2-FP16` (`--q8-dense 0`, clipped outliers) | `149 GiB` | `0.009715` | `0.106743` | `99.0332%` | `29/32` |
 
   *(Active default archive on disk is **`mlx-e8-n8-fp16-37995d60`** (`204.28 GiB` disk, `135 GiB` RAM in `--q8-dense 1`/`3`, hard `175 GiB` GPU safety cap, `0` swaps): no-clip `Q8 G64 FP16-meta` on all 56 routed-expert layers + `Q8 G32 FP16-meta` on all 128 N-gram tables.)*
 - **Wave 6–11 Adaptive Native DFlash-2 Speculative Decoding (`shaders/dflash2.metal`, `src/dflash2.hpp`) with [`Dyluhn/Agnes-3.1-Pro-DFlash2`](https://huggingface.co/Dyluhn/Agnes-3.1-Pro-DFlash2) (`1.12 GiB` on-load RHT-64 PC int8, 5 layers, `draft = 2.89 ms`, adaptive `M = 4/8` + automatic C=1 bypass on low-acceptance prose + lossless state rollback):**
-  - **Structured JSON (`--q8-dense 1`):** **`131.2 tok/s`** real wall-clock (**`5.9–6.1 tok/step`** acceptance, `draft = 2.90 ms`, `verify = 37–38 ms`).
-  - **Code (Python LRU Cache, `--q8-dense 1`):** **`105.6–111.3 tok/s`** (**`4.95–5.08 tok/step`** acceptance, `draft = 2.90 ms`, `verify = 37.1 ms`).
-  - **Prose (`--q8-dense 1`, adaptive C=1 bypass):** **`72.1 tok/s`** (auto-switches to C=1 at step 6 -> **`+44%` faster** than `50.0 tok/s` without bypass).
+  - **Structured JSON (`--q8-dense 1`):** **`127.8–131.2 tok/s`** real wall-clock (**`5.9–6.1 tok/step`** acceptance, `draft = 2.89 ms`, `verify = 36.7–37.5 ms`).
+  - **Code (Python LRU Cache, `--q8-dense 1`):** **`109.6–111.3 tok/s`** (**`4.95–5.08 tok/step`** acceptance, `draft = 2.89 ms`, `verify = 36.7 ms`).
+  - **Prose (`--q8-dense 1`, adaptive C=1 bypass + overlapped N-Gram):** **`74.6 tok/s`** (`+49%` faster than `50.0 tok/s` without bypass).
 - **OpenAI-compatible local server (`tools/agnes_server.py`):** wraps `agnes_metal worker` for zero-reload `/v1/chat/completions` (streaming SSE & non-streaming), `/v1/models`, and `/health`:
   ```sh
   python3 tools/agnes_server.py --port 18891 --q8-dense 1 --drafter dflash2/model.safetensors
