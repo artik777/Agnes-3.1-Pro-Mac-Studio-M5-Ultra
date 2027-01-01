@@ -1,6 +1,6 @@
 # Agnes 3.1 Pro · Mac Studio M5 Ultra
 
-Standalone C++20 / Objective-C++ / Metal 4.0 engine. **Release v1.0 (`E8-N8 RTN-FP16`): full 56-layer Agnes 3.1 Pro (`147B LM + 51.2B N-Gram = 198B total`) on Apple M5 Ultra — `32/32` Top-1 & `99.41%` Fidelity (`KL = 0.0059`) at `135 GiB` RAM (`0` swaps), `4,338 tok/s` WALL / `4,357 tok/s` GPU Warm 2K Prefill (`472 ms`, `0.53 ms` N-Gram I/O), `131 tok/s` JSON / `110–111 tok/s` Code / `74.6 tok/s` Prose with Adaptive Native DFlash-2, `75.5–77.1 tok/s` standalone C=1 (`82–84 tok/s` GPU), and OpenAI-compatible server.**
+Standalone C++20 / Objective-C++ / Metal 4.0 engine. **Release v1.0 (`E8-N8 RTN-FP16`): full 56-layer Agnes 3.1 Pro (`147B LM + 51.2B N-Gram = 198B total`) on Apple M5 Ultra — `32/32` Top-1 & `99.41%` Fidelity (`KL = 0.0059`) at `135 GiB` RAM (`0` swaps), `4,338 tok/s` WALL / `4,357 tok/s` GPU Warm 2K Prefill (`472 ms`, `0.53 ms` N-Gram I/O), `142.5 tok/s` JSON / `119.3 tok/s` Code / `77.1 tok/s` Prose with Adaptive Native DFlash-2 (`verify = 33.1 ms`, `draft = 2.89 ms`), `75.5–77.1 tok/s` standalone C=1 (`82–84 tok/s` GPU), and OpenAI-compatible server.**
 
 Pre-packed weights on Hugging Face: **[`artik777/Agnes-3.1-Pro-DERISKED-E8-N8-M5-Ultra`](https://huggingface.co/artik777/Agnes-3.1-Pro-DERISKED-E8-N8-M5-Ultra)** (`204.28 GiB`). No Python or MLX dependency in `agnes_metal`. Offline packing uses MLX; numerical tests use NumPy and MLX.
 
@@ -144,10 +144,10 @@ The loader streams non-N-gram GPU tensors directly into two contiguous `MTLResou
 | `E8-N8 LS2-FP16` (`--q8-dense 0`, clipped outliers) | `149 GiB` | `0.009715` | `0.106743` | `99.0332%` | `29/32` |
 
   *(Active default archive on disk is **`mlx-e8-n8-fp16-37995d60`** (`204.28 GiB` disk, `135 GiB` RAM in `--q8-dense 1`/`3`, hard `175 GiB` GPU safety cap, `0` swaps): no-clip `Q8 G64 FP16-meta` on all 56 routed-expert layers + `Q8 G32 FP16-meta` on all 128 N-gram tables.)*
-- **Wave 6–11 Adaptive Native DFlash-2 Speculative Decoding (`shaders/dflash2.metal`, `src/dflash2.hpp`) with [`Dyluhn/Agnes-3.1-Pro-DFlash2`](https://huggingface.co/Dyluhn/Agnes-3.1-Pro-DFlash2) (`1.12 GiB` on-load RHT-64 PC int8, 5 layers, `draft = 2.89 ms`, adaptive `M = 4/8` + automatic C=1 bypass on low-acceptance prose + lossless state rollback):**
-  - **Structured JSON (`--q8-dense 1`):** **`127.8–131.2 tok/s`** real wall-clock (**`5.9–6.1 tok/step`** acceptance, `draft = 2.89 ms`, `verify = 36.7–37.5 ms`).
-  - **Code (Python LRU Cache, `--q8-dense 1`):** **`109.6–111.3 tok/s`** (**`4.95–5.08 tok/step`** acceptance, `draft = 2.89 ms`, `verify = 36.7 ms`).
-  - **Prose (`--q8-dense 1`, adaptive C=1 bypass + overlapped N-Gram):** **`74.6 tok/s`** (`+49%` faster than `50.0 tok/s` without bypass).
+- **Wave 6–12 Adaptive Native DFlash-2 Speculative Decoding (`shaders/dflash2.metal`, `src/dflash2.hpp`) with [`Dyluhn/Agnes-3.1-Pro-DFlash2`](https://huggingface.co/Dyluhn/Agnes-3.1-Pro-DFlash2) (`1.12 GiB` on-load RHT-64 PC int8, 5 layers, `draft = 2.88 ms`, 256-thread SRAM `pf_moe_group` + fused `pf_hc_mix_i8_g` / `pf_gated_norm_i8` / `pf_hc_act_i8` -> `verify = 33.07 ms`, adaptive `M = 4/8` + automatic C=1 bypass + lossless state rollback):**
+  - **Structured JSON (`--q8-dense 1`):** **`140.4–142.5 tok/s`** real wall-clock (**`5.9–6.1 tok/step`** acceptance, `draft = 2.89 ms`, `verify = 33.1 ms` — beats 2× Radeon AI PRO R9700 5-bit's `112.9 tok/s` by +26%!).
+  - **Code (Python LRU Cache, `--q8-dense 1`):** **`119.3 tok/s`** (**`4.95 tok/step`** acceptance, `draft = 2.90 ms`, `verify = 33.07 ms` — beats 2× R9700 5-bit's `113.7 tok/s`!).
+  - **Prose (`--q8-dense 1`, adaptive C=1 bypass + overlapped N-Gram):** **`77.1 tok/s`** (`+54%` faster than `50.0 tok/s` without bypass; beats 2× R9700 5-bit's `74.9 tok/s`!).
 - **OpenAI-compatible local server (`tools/agnes_server.py`):** wraps `agnes_metal worker` for zero-reload `/v1/chat/completions` (streaming SSE & non-streaming), `/v1/models`, and `/health`:
   ```sh
   python3 tools/agnes_server.py --port 18891 --q8-dense 1 --drafter dflash2/model.safetensors

@@ -935,6 +935,81 @@ template [[host_name("pf_bf16_nax64")]] kernel void pf_bf16_nax<64>(device const
 template [[host_name("pf_q8_nax16")]] kernel void pf_q8_nax<16>(device const bfloat*, device const uchar*, device const half2*, device float*, constant uint4&, uint2, uint);
 template [[host_name("pf_q8_nax64")]] kernel void pf_q8_nax<64>(device const bfloat*, device const uchar*, device const half2*, device float*, constant uint4&, uint2, uint);
 
+// Fused pf_hc_mix + G64 int8 quant for small M (1 SIMD group per (m, g) -> M*40 SGs = 320 SGs @ M=8!).
+// Eliminates 56 pf_act_i8_f32 dispatches + 56 barriers on attn_hyper_connection!
+[[kernel, max_total_threads_per_threadgroup(256)]]
+void pf_hc_mix_i8_g(device const float2 *norm, device const float2 *gate,
+                    device float2 *xOut, device char2 *dst_q, device float2 *dst_meta,
+                    constant uint2 &mp, ROW) { // {M, M_pad}
+    uint M = mp.x, Mpad = mp.y;
+    if (row >= Mpad * 40u) return;
+    uint m = row / 40u, g = row % 40u;
+    uint idx2 = g * 32u + lane;
+    ulong out2 = ulong(m) * 1280u + idx2;
+    if (m >= M) {
+        dst_q[out2] = char2(0);
+        if (!lane) dst_meta[ulong(g) * Mpad + m] = float2(0.f, 0.f);
+        return;
+    }
+    ulong base2 = ulong(m) * 5120u + idx2;
+    float2 s = 0.f;
+    #pragma clang loop unroll(full)
+    for (uint st = 0u; st < 4u; ++st) {
+        ulong o = base2 + ulong(st) * 1280u;
+        float2 gv = gate[o];
+        s += norm[o] * float2(logistic(gv.x), logistic(gv.y));
+    }
+    float2 xv = 0.25f * s;
+    xOut[out2] = xv;
+    float am = simd_max(max(abs(xv.x), abs(xv.y)));
+    float sc = am > 0.f ? am * (1.f / 127.f) : 1.f;
+    float qinv = am > 0.f ? 127.f / am : 0.f;
+    float2 q = clamp(rint(xv * qinv), -127.f, 127.f);
+    dst_q[out2] = char2(q);
+    float qsum = simd_sum(q.x + q.y);
+    if (!lane) dst_meta[ulong(g) * Mpad + m] = float2(sc, sc * qsum);
+}
+
+// Fused pf_gated_norm + G64 int8 quantization for DeltaNet out_proj (eliminates 42 pf_act_i8_f32 + 42 barriers!).
+// 1 SIMD group per (m, head): lanes 0..15 = group 2*h, lanes 16..31 = group 2*h+1 (16-lane xor reduction!).
+[[kernel, max_total_threads_per_threadgroup(256)]]
+void pf_gated_norm_i8(device float *y, device const float *z, device const bfloat *w,
+                      device char4 *dst_q, device float2 *dst_meta,
+                      constant uint2 &mp, ROW) { // {M, M_pad}
+    uint M = mp.x, Mpad = mp.y;
+    if (row >= Mpad * 48u) return;
+    uint m = row / 48u, h = row % 48u;
+    ulong q4Idx = ulong(m) * 1536u + ulong(h) * 32u + lane;
+    uint g = h * 2u + (lane >> 4);
+    if (m >= M) {
+        dst_q[q4Idx] = char4(0);
+        if ((lane & 15u) == 0u) dst_meta[ulong(g) * Mpad + m] = float2(0.f, 0.f);
+        return;
+    }
+    uint j = row * 128u + lane * 4u;
+    float4 r = ((device float4 *)y)[j >> 2];
+    float inv = rsqrt(simd_sum(dot(r, r)) / 128.f + 1e-6f);
+    float4 z4 = ((device const float4 *)z)[j >> 2];
+    float4 w4 = float4(((device const bfloat4 *)w)[lane]);
+    float4 v = r * inv * w4 * float4(logistic(z4.x), logistic(z4.y), logistic(z4.z), logistic(z4.w));
+    ((device float4 *)y)[j >> 2] = v;
+    float am = max(max(abs(v.x), abs(v.y)), max(abs(v.z), abs(v.w)));
+    am = max(am, simd_shuffle_xor(am, 1u));
+    am = max(am, simd_shuffle_xor(am, 2u));
+    am = max(am, simd_shuffle_xor(am, 4u));
+    am = max(am, simd_shuffle_xor(am, 8u));
+    float sc = am > 0.f ? am * (1.f / 127.f) : 1.f;
+    float qinv = am > 0.f ? 127.f / am : 0.f;
+    float4 q = clamp(rint(v * qinv), -127.f, 127.f);
+    dst_q[q4Idx] = char4(q);
+    float qsum = (q.x + q.z) + (q.y + q.w);
+    qsum += simd_shuffle_xor(qsum, 1u);
+    qsum += simd_shuffle_xor(qsum, 2u);
+    qsum += simd_shuffle_xor(qsum, 4u);
+    qsum += simd_shuffle_xor(qsum, 8u);
+    if ((lane & 15u) == 0u) dst_meta[ulong(g) * Mpad + m] = float2(sc, sc * qsum);
+}
+
 // Exact M=8 compile-time-unrolled register-GEMM (8 explicit scalar accumulators -> ZERO stack spill!).
 // Reads Q8 G64 weights ONCE across all 8 tokens directly against FP32 X (zero prepAct, ~850 GB/s!).
 [[kernel, max_total_threads_per_threadgroup(128)]]
@@ -1758,33 +1833,48 @@ void pf_q8_gemm_m_bf16in(device const uchar *Wq, device const half2 *Wsb, device
     }
 }
 
-// Deduplicate expert IDs across M <= 16 verify tokens (1 thread, <=160 entries -> <4 us).
-kernel void pf_moe_group(device const uint *ids, device const float *probs,
-                         device uint *uniqIds, device uint *uniqMask,
-                         device uint *uniqSlots, device float *uniqProbs,
-                         device uint *numUniq, constant uint &M,
-                         uint tid [[thread_position_in_grid]]) {
-    if (tid != 0u) return;
-    uint count = 0u;
-    for (uint m = 0u; m < M; ++m) {
-        for (uint s = 0u; s < 10u; ++s) {
-            uint id = ids[m * 10u + s];
-            float p = probs[m * 10u + s];
-            uint u = 0u;
-            for (; u < count; ++u) if (uniqIds[u] == id) break;
-            if (u == count) {
-                uniqIds[count] = id;
-                uniqMask[count] = 0u;
-                for (uint k = 0u; k < 16u; ++k) { uniqSlots[count * 16u + k] = 0u; uniqProbs[count * 16u + k] = 0.f; }
-                ++count;
-            }
-            uniqMask[u] |= (1u << m);
-            uniqSlots[u * 16u + m] = s;
-            uniqProbs[u * 16u + m] = p;
-        }
+// Parallel 256-thread SRAM expert deduplication across M <= 16 verify tokens (<2 us instead of 100 us serial!).
+[[kernel, max_total_threads_per_threadgroup(256)]]
+void pf_moe_group(device const uint *ids, device const float *probs,
+                  device uint *uniqIds, device uint *uniqMask,
+                  device uint *uniqSlots, device float *uniqProbs,
+                  device uint *numUniq, constant uint &M,
+                  uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup atomic_uint expMask[512];
+    threadgroup uint expIdx[512];
+    threadgroup uint tgCount;
+    atomic_store_explicit(&expMask[tid], 0u, memory_order_relaxed);
+    atomic_store_explicit(&expMask[tid + 256u], 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint total = M * 10u;
+    if (tid < total) {
+        uint e = ids[tid], m = tid / 10u;
+        atomic_fetch_or_explicit(&expMask[e], 1u << m, memory_order_relaxed);
     }
-    numUniq[0] = count;
-    for (uint u = count; u < 160u; ++u) { uniqIds[u] = 512u; uniqMask[u] = 0u; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!tid) {
+        uint cnt = 0u;
+        for (uint e = 0u; e < 512u; ++e) {
+            uint mk = atomic_load_explicit(&expMask[e], memory_order_relaxed);
+            if (mk) {
+                expIdx[e] = cnt;
+                uniqIds[cnt] = e;
+                uniqMask[cnt] = mk;
+                ++cnt;
+            }
+        }
+        tgCount = cnt;
+        numUniq[0] = cnt;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint cnt = tgCount;
+    for (uint u = cnt + tid; u < total; u += 256u) { uniqIds[u] = 512u; uniqMask[u] = 0u; }
+    if (tid < total) {
+        uint m = tid / 10u, s = tid % 10u;
+        uint u = expIdx[ids[tid]];
+        uniqSlots[u * 16u + m] = s;
+        uniqProbs[u * 16u + m] = probs[tid];
+    }
 }
 
 // Grouped deduplicated expert_up for M <= 16: zero-spill cnt=1 & cnt=2 register fast paths!

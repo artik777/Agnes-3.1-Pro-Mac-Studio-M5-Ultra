@@ -602,6 +602,22 @@ int main(int argc,char **argv) {
                             d.prefiller->gemm(e,l->prefix+"mlp.shared_expert.down_proj.weight",M,2560,640,Mpad,d.prefiller->gate,d.prefiller->moe,q8,true);
                             d.prefiller->barrier(e);
                         }});
+                        double gatt=0, misc=0;
+                        gatt=run([&](Encoder e){ uint32_t pm[2]={0,M}; for(auto &l:d.layers) if(l->global){
+                            d.prefiller->dispatch1D(e,"pf_global_qk",(M*26u+7u)/8u,256,{d.prefiller->qg,d.prefiller->k,d.prefiller->v,d.weights.refs.at(l->prefix+"self_attn.q_norm.weight"),d.weights.refs.at(l->prefix+"self_attn.k_norm.weight"),l->keys,l->values,d.prefiller->qBf16,d.prefiller->kBf16,d.prefiller->vBf16},pm,8);
+                            d.prefiller->dispatch1D(e,"pf_indexer_k",1,32,{d.prefiller->idxQk,d.weights.refs.at(l->prefix+"self_attn.indexer.k_layernorm.weight"),l->idxRaw,l->idxBlocks},pm,8);
+                            d.prefiller->barrier(e);
+                            d.prefiller->dispatch1D(e,"pf_global_attn",24u*M,256,{d.prefiller->qg,l->keys,l->values,d.prefiller->recurrent},pm,8);
+                            d.prefiller->barrier(e);
+                        }});
+                        misc=run([&](Encoder e){ for(auto &l:d.layers){
+                            d.prefiller->dispatch1D(e,"pf_inject",(M*10240u+255u)/256u,256,{d.prefiller->h,d.prefiller->attn,d.prefiller->inj},&M,4); d.prefiller->barrier(e);
+                            d.prefiller->dispatch1D(e,"pf_route",(M+7u)/8u,256,{d.prefiller->logits,d.prefiller->ids,d.prefiller->probs},&M,4);
+                            uint32_t ng=M*640u; d.prefiller->dispatch1D(e,"pf_swiglu",(ng+255u)/256u,256,{d.prefiller->gate,d.prefiller->up},&ng,4); d.prefiller->barrier(e);
+                            d.prefiller->dispatch1D(e,"pf_moe_group",1,256,{d.prefiller->ids,d.prefiller->probs,d.prefiller->uniqIds,d.prefiller->uniqMask,d.prefiller->uniqSlots,d.prefiller->uniqProbs,d.prefiller->numUniq},&M,4); d.prefiller->barrier(e);
+                            if(!l->global){ d.prefiller->dispatch1D(e,"pf_gated_norm",(M*48u+7u)/8u,256,{d.prefiller->recurrent,d.prefiller->z,d.weights.refs.at(l->prefix+"linear_attn.norm.weight")},&M,4); d.prefiller->barrier(e); }
+                        }});
+                        if (r==4) std::cout<<"  [56L extra] global_attn="<<gatt*56.0/depth/1e3<<"ms  misc(inj+rt+sw+grp+gn)="<<misc*56.0/depth/1e3<<"ms\n";
                     }
                     double s=56.0/depth/5.0/1e3;
                     std::cout<<"  [56L extrap] hyper="<<hy*s<<"ms  attn_proj="<<ap*s<<"ms  delta+conv="<<dc*s<<"ms  moe_dense="<<md*s<<"ms\n";

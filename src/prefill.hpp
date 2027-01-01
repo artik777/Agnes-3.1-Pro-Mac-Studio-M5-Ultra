@@ -266,17 +266,29 @@ struct PrefillEngine {
         }
         dispatch1D(e, "pf_hc_norm", 4u * M, 256, {h, nw, norm});
         barrier(e);
-        prepAct(e, norm, M, 10240, Mpad, q8, q8==0);
+        // When M <= 8 and q8 == 1, input_mix_weight_down (N=320) uses pf_q8_gemm_exact8_sk reading FP32 norm directly!
+        if (!(q8 == 1 && M <= 8u)) prepAct(e, norm, M, 10240, Mpad, q8, q8==0);
         gemm(e, l.prefix + p + "block_inject_weight.weight", M, 4, 10240, Mpad, norm, inj, 0);
         gemm(e, l.prefix + p + "input_mix_weight_down.weight", M, 320, 10240, Mpad, norm, low, q8, true);
         barrier(e);
-        uint32_t nlow = M * 320u;
-        dispatch1D(e, "pf_hc_act", (nlow+255u)/256u, 256, {low}, &nlow, 4);
-        barrier(e);
-        prepAct(e, low, M, 320, Mpad, q8, q8==0);
+        if (q8 == 1) {
+            uint32_t mp[2] = {M, Mpad};
+            dispatch1D(e, "pf_hc_act_i8", Mpad, 160, {low, aI8, aMeta}, mp, 8);
+            barrier(e);
+        } else {
+            uint32_t nlow = M * 320u;
+            dispatch1D(e, "pf_hc_act", (nlow+255u)/256u, 256, {low}, &nlow, 4);
+            barrier(e);
+            prepAct(e, low, M, 320, Mpad, q8, q8==0);
+        }
         gemm(e, l.prefix + p + "input_mix_weight_up.weight", M, 10240, 320, Mpad, low, mix, q8);
         barrier(e);
-        dispatch1D(e, "pf_hc_mix", (M*2560u+255u)/256u, 256, {norm, mix, x}, &M, 4);
+        if (q8 == 1 && M <= 8u && p == "attn_hyper_connection.") {
+            uint32_t mp[2] = {M, Mpad};
+            dispatch1D(e, "pf_hc_mix_i8_g", (Mpad*40u+7u)/8u, 256, {norm, mix, x, aI8, aMeta}, mp, 8);
+        } else {
+            dispatch1D(e, "pf_hc_mix", (M*2560u+255u)/256u, 256, {norm, mix, x}, &M, 4);
+        }
         barrier(e);
     }
 
@@ -325,7 +337,7 @@ struct PrefillEngine {
         if (l.index == 1) lexical(e, l, pos0, M, Mpad, vs);
         int q8 = l.q8Mode;
         hyper(e, l, "attn_hyper_connection.", M, Mpad, l.global, prevMoEDeferred, moe);
-        if (q8 != 3 && !(q8 == 1 && M >= 32u)) prepAct(e, x, M, 2560, Mpad, q8, l.global || q8==0);
+        if (q8 != 3 && !(q8 == 1 && (M >= 32u || M <= 8u))) prepAct(e, x, M, 2560, Mpad, q8, l.global || q8==0);
         if (l.global) {
             int q8kv = (l.q8Mode == 1 || l.q8Mode == 3) ? l.q8Mode : 0;
             Buffer iqkOut = (vs ? vs->global[globalIdx].idxQk : idxQk);
@@ -410,9 +422,15 @@ struct PrefillEngine {
                 dispatch1D(e, "pf_delta", 1536u/8u, 256, {qkv, aOut, bOut, l.state, recurrent}, &M, 4);
                 barrier(e);
             }
-            dispatch1D(e, "pf_gated_norm", (M*48u+7u)/8u, 256, {recurrent, z, gain}, &M, 4);
-            barrier(e);
-            prepAct(e, recurrent, M, 6144, Mpad, q8, q8==0);
+            if (q8 == 1) {
+                uint32_t mp[2] = {M, Mpad};
+                dispatch1D(e, "pf_gated_norm_i8", (Mpad*48u+7u)/8u, 256, {recurrent, z, gain, aI8, aMeta}, mp, 8);
+                barrier(e);
+            } else {
+                dispatch1D(e, "pf_gated_norm", (M*48u+7u)/8u, 256, {recurrent, z, gain}, &M, 4);
+                barrier(e);
+                prepAct(e, recurrent, M, 6144, Mpad, q8, q8==0);
+            }
             gemm(e, p + "out_proj.weight", M, 2560, 6144, Mpad, recurrent, attn, q8, true);
             barrier(e);
         }
@@ -422,7 +440,8 @@ struct PrefillEngine {
         }
 
         hyper(e, l, "mlp_hyper_connection.", M, Mpad, true, q8 == 3);
-        if (q8 != 3 && !(q8 == 1 && M >= 32u)) prepAct(e, x, M, 2560, Mpad, q8, true);
+        // On M <= 8 and q8 == 1, ALL MLP projections (gate, shared_gate, shared_up/gate, experts) read FP32 x directly!
+        if (q8 != 3 && !(q8 == 1 && (M >= 32u || M <= 8u))) prepAct(e, x, M, 2560, Mpad, q8, true);
         gemm(e, l.prefix + "mlp.gate.weight", M, 512, 2560, Mpad, x, logits, 0);
         gemm(e, l.prefix + "mlp.shared_expert_gate.weight", M, 1, 2560, Mpad, x, sharedGate, 0);
         gemm(e, l.prefix + "mlp.shared_expert.gate_proj.weight", M, 640, 2560, Mpad, x, gate, q8);
@@ -440,7 +459,7 @@ struct PrefillEngine {
             if (M <= 8u) {
                 unsigned maxU = M * 10u;
                 // aI8 & aMeta STILL hold x from prepAct(x)! Run pf_pc_expert_up_grp BEFORE prepAct(gate)!
-                dispatch1D(e, "pf_moe_group", 1, 32, {ids, probs, uniqIds, uniqMask, uniqSlots, uniqProbs, numUniq}, &M, 4);
+                dispatch1D(e, "pf_moe_group", 1, 256, {ids, probs, uniqIds, uniqMask, uniqSlots, uniqProbs, numUniq}, &M, 4);
                 barrier(e);
                 dispatch1D(e, "pf_pc_expert_up_grp", (maxU*640u)/4u, 128, {wUp, scUp, uniqIds, uniqMask, uniqSlots, aI8, aMeta, mid});
                 barrier(e);
@@ -495,7 +514,7 @@ struct PrefillEngine {
             Ref wDn = weights.refs.at(ep + "down_proj");
             if (M <= 8u) {
                 unsigned maxU = M * 10u;
-                dispatch1D(e, "pf_moe_group", 1, 32, {ids, probs, uniqIds, uniqMask, uniqSlots, uniqProbs, numUniq}, &M, 4);
+                dispatch1D(e, "pf_moe_group", 1, 256, {ids, probs, uniqIds, uniqMask, uniqSlots, uniqProbs, numUniq}, &M, 4);
                 gemm(e, l.prefix + "mlp.shared_expert.down_proj.weight", M, 2560, 640, Mpad, gate, moe, q8, true);
                 barrier(e);
                 dispatch1D(e, "pf_expert_up_grp16", (maxU*640u)/4u, 128, {wUp, uniqIds, uniqMask, uniqSlots, x, mid});
@@ -538,7 +557,7 @@ struct PrefillEngine {
         Ref sbDn = weights.refs.at(ep + "down_proj.__sb");
         if (M <= 8u) {
             unsigned maxU = M * 10u;
-            dispatch1D(e, "pf_moe_group", 1, 32, {ids, probs, uniqIds, uniqMask, uniqSlots, uniqProbs, numUniq}, &M, 4);
+            dispatch1D(e, "pf_moe_group", 1, 256, {ids, probs, uniqIds, uniqMask, uniqSlots, uniqProbs, numUniq}, &M, 4);
             gemm(e, l.prefix + "mlp.shared_expert.down_proj.weight", M, 2560, 640, Mpad, gate, moe, q8, true);
             barrier(e);
             std::string nUp = "pf_expert_up_grp"s + std::to_string(l.expBits[0]) + (l.expFp16[0] ? "half" : "bfloat");
