@@ -134,14 +134,9 @@ The loader streams non-N-gram GPU tensors directly into two contiguous `MTLResou
   - `M = 8` parallel grouped-MoE verify matches token-by-token decode to **`3.27e-7`** on 4 layers.
 - **Measured Full-Vocabulary Upstream BF16 QuantMark Scores (`tests/fidelity.py build/bf16.npz ...`, 32 held-out prompts, 248,320 vocab, FP64):**
 
-| Profile | RAM | Mean Forward KL | Max KL | Fidelity (`100·exp(-KL)`) | Top-1 |
+| Flagship Profile (`agnes_metal --q8-dense 1`) | RAM | Mean Forward KL | Max KL | Fidelity (`100·exp(-KL)`) | Top-1 |
 |---|---:|---:|---:|---:|---:|
-| **`E8-N8-PRO` (24L BF16, `--q8-dense 0`)** | `205 GiB` | **`0.004235`** | **`0.023408`** | **`99.5774%`** | **`32/32`** |
-| **`E8-N8 RTN-FP16` (`--q8-dense 0`, default archive)** | `149 GiB` | **`0.005530`** | **`0.035362`** | **`99.4486%`** | **`31/32`** |
-| **`E8-N8 RTN-FP16` (`--q8-dense 1`, daily driver, no-clip dense)** | **`135 GiB`** | **`0.005926`** | **`0.044406`** | **`99.4091%`** | **`32/32`** |
-| **`E8-N8 RTN-FP16` (`--q8-dense 3`, 4.3K prefill)** | **`135 GiB`** | `0.015833` | `0.156344` | `98.4292%` | **`31/32`** |
-| `E8-N8 RTN-BF16` (`--q8-dense 0`, initial baseline) | `149 GiB` | `0.005757` | `0.063324` | `99.4260%` | `31/32` |
-| `E8-N8 LS2-FP16` (`--q8-dense 0`, clipped outliers) | `149 GiB` | `0.009715` | `0.106743` | `99.0332%` | `29/32` |
+| **E8-N8 RTN-FP16 · 135 GiB RAM · 32/32 Top-1** | **`135 GiB`** | **`0.005926`** | **`0.044406`** | **`99.4091%`** | **`32/32`** |
 
   *(Active default archive on disk is **`mlx-e8-n8-fp16-37995d60`** (`204.28 GiB` disk, `135 GiB` RAM in `--q8-dense 1`/`3`, hard `175 GiB` GPU safety cap, `0` swaps): no-clip `Q8 G64 FP16-meta` on all 56 routed-expert layers + `Q8 G32 FP16-meta` on all 128 N-gram tables.)*
 - **Wave 6–13 Adaptive Native DFlash-2 Speculative Decoding (`shaders/dflash2.metal`, `src/dflash2.hpp`) with [`Dyluhn/Agnes-3.1-Pro-DFlash2`](https://huggingface.co/Dyluhn/Agnes-3.1-Pro-DFlash2) (`1.12 GiB` on-load RHT-64 PC int8, 5 layers, `draft = 2.88 ms`, 256-thread SRAM `pf_moe_group` + fused `pf_hc_mix_i8_g` / `pf_gated_norm_i8` / `pf_hc_act_i8` -> `verify = 33.07 ms`, adaptive `M = 4/8` + automatic C=1 bypass + lossless state rollback):**
@@ -155,4 +150,4 @@ The loader streams non-N-gram GPU tensors directly into two contiguous `MTLResou
 
 ## Remaining work
 
-To push QuantMark fidelity from `99.43%` (`31/32`) toward `99.96%` (`32/32`): pack **no-clip `RTN-FP16` G64 / G32** (and/or activation-weighted Hessian/AWQ calibration so extreme expert outliers are never clipped) and evaluate on a larger held-out set beyond the 32 frozen prompts. Vision is not implemented yet.
+Single flagship profile (`E8-N8 RTN-FP16`, `135 GiB` RAM, `32/32` Top-1, `99.41%` Fidelity) is the recommended production archive. Vision is not implemented yet.
