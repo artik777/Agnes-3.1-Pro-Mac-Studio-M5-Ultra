@@ -64,15 +64,16 @@ def sweep(raw):
         return (np.clip(np.rint(rows/scales),-127,127)*scales).reshape(t.shape)
 
     modes = [(16,0,'fp32'),(6,64,'fp32'),(6,32,'fp32'),(8,64,'fp32'),(8,32,'fp32'),
-             (8,64,'affine8'),(8,64,'row8')]
+             (8,64,'fp16-meta'),(8,32,'fp16-meta'),(8,64,'affine8'),(8,64,'row8')]
     for bits,group,mode in modes:
         t = perf_counter()
-        packed = [mx.quantize(w, bits=bits,group_size=group) for w in matrices] if group else []
+        packed = [mx.quantize(w.astype(mx.float16) if mode=='fp16-meta' else w,
+                              bits=bits,group_size=group) for w in matrices] if group else []
         if packed:
             mx.eval(packed)
         elapsed = perf_counter()-t
         def activate(x):
-            if mode=='fp32':
+            if mode in ('fp32','fp16-meta'):
                 return x
             return symmetric(x,64 if mode=='affine8' else x.size)
         def get(j,idx):

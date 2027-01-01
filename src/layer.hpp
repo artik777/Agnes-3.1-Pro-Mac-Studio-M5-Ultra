@@ -59,10 +59,14 @@ struct DeltaLayer {
         unsigned bits = [desc[@"shape"] isEqual:@[@512,@(rows),@(width/4)]] ? 8 : 6;
         auto w = weights.get(p,@[@512,@(rows),@(width*bits/32)],@"U32");
         NSArray *shape = @[@512,@(rows),@(width/64)];
-        auto s = weights.get(p+".scales",shape);
-        auto bias = weights.get(p+".biases",shape);
-        if (down) gpu.run(e,bits == 8 ? "expert_down8" : "expert_down6",25600,{w,s,bias,ids,mid,experts});
-        else gpu.run(e,bits == 8 ? "expert_up8" : "expert_up6",6400,{w,s,bias,ids,x,mid});
+        auto meta = weights.index.at(p+".scales").desc;
+        bool fp16 = bits==8 && [meta[@"dtype"] isEqual:@"F16"];
+        NSString *dtype = fp16 ? @"F16" : @"BF16";
+        auto s = weights.get(p+".scales",shape,dtype);
+        auto bias = weights.get(p+".biases",shape,dtype);
+        auto name = (down ? "expert_down"s : "expert_up"s)+std::to_string(bits)+(fp16 ? "half" : "bfloat");
+        if (down) gpu.run(e,name.c_str(),25600,{w,s,bias,ids,mid,experts});
+        else gpu.run(e,name.c_str(),6400,{w,s,bias,ids,x,mid});
     }
     void feedForward(Encoder e) {
         linear(e,"mlp.gate",x,logits);

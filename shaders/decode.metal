@@ -97,9 +97,9 @@ kernel void route(device const float *logits, device uint *ids, device float *p,
 }
 
 // MLX affine G64. Q8 uses aligned byte vectors, Q6 packs four values into 24 bits.
-template <uint N, uint M, uint Bits>
-inline float qdot(device const uchar *packed, device const bfloat *scales,
-                   device const bfloat *bias, device const float *x,
+template <uint N, uint M, uint Bits, typename Scale>
+inline float qdot(device const uchar *packed, device const Scale *scales,
+                   device const Scale *bias, device const float *x,
                    uint expert, uint r, uint lane) {
     uint base = (expert * M + r) * N;
     float acc = 0;
@@ -118,8 +118,8 @@ inline float qdot(device const uchar *packed, device const bfloat *scales,
     return simd_sum(acc);
 }
 
-template <uint Bits>
-kernel void expert_up(device const uchar *w, device const bfloat *s, device const bfloat *b,
+template <uint Bits, typename Scale>
+kernel void expert_up(device const uchar *w, device const Scale *s, device const Scale *b,
                       device const uint *ids, device const float *x, device float *out, ROW) {
     uint id = ids[row/640], r = row%640;
     float gate = qdot<2560,1280,Bits>(w,s,b,x,id,r,lane);
@@ -127,21 +127,23 @@ kernel void expert_up(device const uchar *w, device const bfloat *s, device cons
     if (!lane) out[row] = silu(gate)*up;
 }
 
-template <uint Bits>
-kernel void expert_down(device const uchar *w, device const bfloat *s, device const bfloat *b,
+template <uint Bits, typename Scale>
+kernel void expert_down(device const uchar *w, device const Scale *s, device const Scale *b,
                         device const uint *ids, device const float *x, device float *out, ROW) {
     uint slot = row/2560;
     float v = qdot<640,2560,Bits>(w,s,b,x+slot*640,ids[slot],row%2560,lane);
     if (!lane) out[row] = v;
 }
 
-#define SPECIALIZE(F, B) template [[host_name(#F #B)]] kernel void F<B>( \
-    device const uchar *, device const bfloat *, device const bfloat *,   \
+#define SPECIALIZE(F, B, T) template [[host_name(#F #B #T)]] kernel void F<B,T>( \
+    device const uchar *, device const T *, device const T *, \
     device const uint *, device const float *, device float *, uint, uint);
-SPECIALIZE(expert_up, 6)
-SPECIALIZE(expert_down, 6)
-SPECIALIZE(expert_up, 8)
-SPECIALIZE(expert_down, 8)
+SPECIALIZE(expert_up, 6, bfloat)
+SPECIALIZE(expert_down, 6, bfloat)
+SPECIALIZE(expert_up, 8, bfloat)
+SPECIALIZE(expert_down, 8, bfloat)
+SPECIALIZE(expert_up, 8, half)
+SPECIALIZE(expert_down, 8, half)
 
 kernel void swiglu(device float *x, device const float *up, IDX) { x[i] = silu(x[i])*up[i]; }
 

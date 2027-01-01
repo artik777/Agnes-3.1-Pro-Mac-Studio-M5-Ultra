@@ -56,6 +56,23 @@ Best raw sample 224.84 TOPS. `shaders/prefill.metal` is a standalone projection 
 
 To assess quantization separately, pass a directory containing **original** BF16 shards 35 and 36 to `python3 tests/compare.py mlx-e8-n8-37995d60 /path/to/bf16`. On six real token embeddings, mean relative L2 of the layer-0 routed branch vs BF16 weights with FP32 arithmetic: E6 G64 2.2710%, E8 G64 0.7172%, E8 G32 0.6326%. Simulating A8 on both projections: G64 affine 1.2377%, per-row 2.3836%. These are local errors, not percentages of model quality. E8 G64 with FP32 activations stays the decode baseline.
 
+## Quality target — not a measured model score
+
+The Glimmer-style target is **mean forward KL ≤ 0.00038 nats and 32/32 Top-1**, equivalent to at least 99.962% on `100*exp(-mean KL)` before rounding (99.96% displayed). This measures next-token distribution agreement, not task accuracy. `tests/heldout.json` is a new fixed set of 32 raw continuations across 10 domains, not Glimmer's original prompts. Do not tune against these; use separate calibration data. Use the same DERISKED revision, reset state per prompt, and compare the last valid position before sampling or truncation. No chat prefix or special tokens. The full model and BF16 logit exporters are not implemented yet.
+
+```sh
+hf download Blackfrost-Research/Agnes-3.1-Pro-DERISKED tokenizer.json --revision 37995d60ea48f31300f43421542dd8cf62be0f58 --local-dir build
+# Requires tokenizers (tested 0.22.2). -1 is right padding, never feed it to the model.
+python3 tests/fidelity.py --export build/heldout.npy
+python3 -m unittest discover -s tests -p 'test_*.py'
+# Once both real dumps exist:
+python3 tests/fidelity.py build/bf16.npz build/e8.npz
+```
+
+NPZ fields: `revision` (scalar string), `variant` (`BF16` for the reference, other name for candidate), `input_ids` (actual padded integer inputs), `logits` (32×248320 FP32/FP64 raw values). The scorer verifies the token hash and uses all 248320 logits in FP64. It exits nonzero if either target fails. Report a larger teacher-forced set and routing divergence separately before a release.
+
+**Layer-0 experiment only:** `python3 tests/pack_trial.py build/raw` takes verified original shards 35/36 and reuses the E8 embedding shard. `make check WEIGHTS=build/e8-fp16-trial` exercises the FP16-metadata decode kernel. Casting the original BF16 expert weights to FP16 before affine Q8 packing reduced mean routed relative L2 from 0.7172% to 0.5563% at G64 on the six development tokens, without increasing the payload. This is not a full-model KL measurement. The baseline archive and standalone NAX tests still use BF16 metadata.
+
 ## Remaining work
 
 Next: PLE/N-gram row lookup at layer 1 (zero-based), global attention with RoPE and sparse indexing, the full layer stack, final mixer and vocabulary head. Then tokenizer, prefill, end-to-end parity and BF16 quality evaluation before optimizing throughput. No full model speed, quality or context-length claims yet.
