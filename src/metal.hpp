@@ -20,24 +20,48 @@ inline void require(bool ok, const std::string &msg) {
 
 // Compile static bindings once. The only varying scalar arguments are
 // token id, position and visible KV length; no weight lookup in the hot path.
-enum class Param { None, Fixed, Position, Count, ScoreCount };
+enum class Param { None, Fixed, Position, Count, ScoreCount, RowsWidth, BlockScore, BlockTopK, BlockBarrier };
 struct Dispatch {
+    std::string label;
     Pipeline pipeline;
-    std::array<Buffer,8> buffers{};
-    unsigned n, groups, value;
+    std::array<Buffer,12> buffers{};
+    unsigned n, groups, threads;
+    std::array<unsigned,2> value{};
     Param param;
+    bool barrier;
 
-    void encode(Encoder e,unsigned pos,bool batch=true) const {
-        [e setComputePipelineState:pipeline];
-        for (unsigned i=0;i<n;++i) [e setBuffer:buffers[i] offset:0 atIndex:i];
+    void encode(Encoder e,unsigned pos,Pipeline *last=nullptr) const {
+        unsigned nb = (pos + 1u) >> 2;
+        if (param==Param::BlockBarrier) {
+            if (nb > 512u) [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            return;
+        }
+        if (barrier) {
+            [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            return;
+        }
+        if ((param==Param::BlockScore || param==Param::BlockTopK) && nb <= 512u) return;
+        if (!last || *last!=pipeline) {
+            [e setComputePipelineState:pipeline];
+            if (last) *last=pipeline;
+        }
+        static constexpr NSUInteger zeros[12]={};
+        [e setBuffers:buffers.data() offsets:zeros withRange:NSMakeRange(0,n)];
         unsigned total=groups;
-        if (param!=Param::None) {
-            unsigned scalar=param==Param::Fixed ? value : (param==Param::Position ? pos : pos+1);
+        if (param==Param::RowsWidth) {
+            [e setBytes:value.data() length:8 atIndex:n];
+        } else if (param==Param::BlockScore) {
+            total=(nb+7u)/8u;
+            [e setBytes:&nb length:4 atIndex:n];
+        } else if (param==Param::BlockTopK) {
+            total=1u;
+            [e setBytes:&nb length:4 atIndex:n];
+        } else if (param!=Param::None) {
+            unsigned scalar=param==Param::Fixed ? value[0] : (param==Param::Position ? pos : pos+1);
             if (param==Param::ScoreCount) total*=scalar;
             [e setBytes:&scalar length:4 atIndex:n];
         }
-        unsigned simds=batch && total%4==0 ? 4 : 1;
-        [e dispatchThreadgroups:MTLSizeMake(total/simds,1,1) threadsPerThreadgroup:MTLSizeMake(32*simds,1,1)];
+        [e dispatchThreadgroups:MTLSizeMake(total,1,1) threadsPerThreadgroup:MTLSizeMake(threads,1,1)];
     }
 };
 using Program = std::vector<Dispatch>;
@@ -79,15 +103,38 @@ struct Metal {
         Dispatch d{};
         d.pipeline=pipelines.at(name);
         d.groups=groups;
+        d.threads=32;
         d.param=scalar ? Param::Fixed : param;
-        d.value=scalar ? *scalar : 0;
+        d.value[0]=scalar ? *scalar : 0;
         require(args.size()<=d.buffers.size(),"Too many Metal arguments");
         for (Buffer b:args) d.buffers[d.n++]=b;
-        if (enc) d.encode(enc,0,false); // immediate kernels: one SIMD group per threadgroup
+        if (enc) d.encode(enc,0);
         else program.push_back(d);
     }
+    void dispatch(const char *name, unsigned groups, unsigned threads,
+                  std::initializer_list<Buffer> args, Param param=Param::None,
+                  unsigned v0=0, unsigned v1=0) {
+        Dispatch d{};
+        d.label=name;
+        d.pipeline=pipelines.at(name);
+        d.groups=groups;
+        d.threads=threads;
+        d.param=param;
+        d.value={v0,v1};
+        require(args.size()<=d.buffers.size(),"Too many Metal arguments");
+        for (Buffer b:args) d.buffers[d.n++]=b;
+        program.push_back(d);
+    }
+    void barrier(bool sparseOnly=false) {
+        Dispatch d{};
+        d.label=sparseOnly ? "sparse_barrier" : "barrier";
+        d.param=sparseOnly ? Param::BlockBarrier : Param::None;
+        d.barrier=true;
+        program.push_back(d);
+    }
     void replay(Encoder enc,unsigned pos,size_t count) const {
-        for (size_t j=0;j<count;++j) program[j].encode(enc,pos);
+        Pipeline last=nil;
+        for (size_t j=0;j<count;++j) program[j].encode(enc,pos,&last);
     }
 };
 

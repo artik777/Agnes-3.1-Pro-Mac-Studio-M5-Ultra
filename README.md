@@ -26,14 +26,18 @@ make nax                       # Metal 4 INT8 gate/up microbench, E8 archive
 make unit
 make check-stack DEPTH=4     # E8 prefix, needs shards 1–43
 make check-stack DEPTH=24    # needs 1–83
+make test-sparse             # Layer-3 QSA sparse indexer at N=2602 (650->512 blocks + tail)
 make bench-stack DEPTH=4
 ```
 
-The loader follows the original index, including layers 24–31 stored in shards 132–139. N-gram embeddings are file-backed: the CPU reads 16 selected rows (2880 packed bytes/token) instead of copying the entire table to Metal. Layer 1 uses the PLE gate and a nine-position ring for dilated convolution. Every fourth layer runs gated global attention with 24 query heads, 2 KV heads, partial YaRN RoPE and an FP32 KV cache. The text path rejects inputs beyond 2048 steps: up to this limit every visible block fits the sparse indexer's budget. This is not a long-context benchmark.
+The loader follows the original index, including layers 24–31 stored in shards 132–139. N-gram embeddings are file-backed: the CPU reads 16 selected rows (2880 packed bytes/token) instead of copying the entire table to Metal. Layer 1 uses the PLE gate and a nine-position ring for dilated convolution. Every fourth layer runs gated global attention with 24 query heads, 2 KV heads, partial YaRN RoPE, an FP32 KV cache, and the QSA sparse indexer (`AgnesProTextQSAIndexer`: 4-token pooled key blocks, exact 4-pass radix top-512 block selection with deterministic tie-breaking, attending densely below 2052 tokens and to 2048 selected + tail tokens above). Context size defaults to 4096 and is configurable up to 65536 via `AGNES_CTX`.
 
-`tests/stack.py` uses a separate NumPy calculation with mapped E8 tensors and includes an EOS boundary and ring wrap. On 12 consecutive IDs × 24 layers, all 192 N-gram indices and 2880 ordered expert choices matched; maximum relative L2 of the final hidden state was 9.94e-7. Hidden vectors were bit-identical after A/B/A/B resets. This verifies consistency with the same packed weights, not with the upstream BF16 model.
+`tests/stack.py` uses a separate NumPy calculation with mapped E8 tensors and includes an EOS boundary and ring wrap. On 12 consecutive IDs × 24 layers, all 192 N-gram indices and 2880 ordered expert choices matched; maximum relative L2 of the final hidden state was 9.62e-7. Hidden vectors were bit-identical after A/B/A/B resets. `make test-sparse` checks `indexer_qk`, `indexer_score`, `indexer_topk`, and sparse `global_attn` on real Layer-3 weights at 2602 tokens (650 blocks -> top-512 + 2 tail) against an independent scalar CPU reference (512/512 valid top-K blocks, attention relL2 5.84e-6).
 
-Warm prefix measurements (M5 Ultra, 100 steps cycling `248044 42 100 101`, no LM head): vectorized BF16 matvecs, four SIMD groups per eligible threadgroup and cached dispatch bindings reduced four-layer GPU time from 4.21 to 2.25 ms/step (wall 4.50 to 2.44 ms). At 24 layers the measured time was 12.21 ms GPU / 12.60 ms wall. These timings must not be reported as model tokens/s.
+Warm prefix measurements (M5 Ultra, 100 steps cycling `248044 42 100 101`, no LM head):
+- Initial 4-layer stack: `4.21 ms` GPU (`4.50 ms` wall).
+- Wave 0 (vectorized BF16 + 4 SIMD/TG + cached bindings): 4 layers `2.25 ms` GPU (`2.44 ms` wall); 24 layers `12.21 ms` GPU (`12.60 ms` wall).
+- Wave 1 (`MTLDispatchTypeConcurrent`, shared L2/SLC workspace, 2-row 4x-unrolled 256-thread BF16 GEMV, split-K `hc_down_inject`, fused `hc_up_mix` / `linear2_inject` / `linear_swiglu` / `global_attn` / `expert_up` / `expert_down_combine`): 4 layers **`1.39 ms`** GPU (`1.60 ms` wall); 24 layers **`7.60–7.93 ms`** GPU (`8.06–8.39 ms` wall, **`~630–655 GB/s`** sustained across 4.98 GB active weights). These timings exclude LM head and must not be reported as full-model tokens/s.
 
 ## E8-N8 weights
 
@@ -67,7 +71,7 @@ python3 pack.py --build --refine --local build/raw --layer-zero
 python3 tests/compare.py mlx-e8-n8-ls2-37995d60 build/raw
 ```
 
-Layer 0, six development tokens: routed branch mean relative L2 vs original BF16 matrices **0.5195%** (maximum 0.6349%) vs 0.7172% for baseline E8 G64. Quantization alone for both matrices took 1.44 s; 4.26 s including local file verification, packing and saving. Not the time to convert 56 layers. The full baseline build has not been replaced by this trial.
+Layer 0, 32 held-out prompts (via `tools/bf16_oracle.py --max-layer 1 --local-bf16 build/raw`): final hidden-state relative L2 vs original BF16 — E6-N8 `0.5339%` (max `0.7276%`), baseline E8-N8 `0.1777%` (max `0.2597%`), **E8-N8 LS2 `0.1309%` (max `0.1833%`)**. On the six development tokens, routed branch mean relative L2 is **0.5195%** vs `0.7172%` for baseline E8 G64. Quantization alone for both matrices took 1.44 s; 4.26 s including local file verification, packing and saving. Not the time to convert 56 layers. The full baseline build has not been replaced by this trial.
 
 ## INT8 NAX measurements (isolated expert, not end-to-end)
 
@@ -92,11 +96,13 @@ hf download Blackfrost-Research/Agnes-3.1-Pro-DERISKED tokenizer.json --revision
 # Requires tokenizers (tested 0.22.2). -1 is right padding, never feed it to the model.
 python3 tests/fidelity.py --export build/heldout.npy
 python3 -m unittest discover -s tests -p 'test_*.py'
-# After the full archive exists (experimental):
+# After the full archive exists:
 python3 tests/smoke.py mlx-e8-n8-37995d60
-python3 complete.py --limit 16 'The capital of France is'
+python3 complete.py --chat --no-think --limit 64 'Explain what a mutex is in two sentences.'
 python3 tests/export.py mlx-e8-n8-37995d60 --output build/e8.npz
-# Once both real dumps exist:
+# Streaming <12 GiB RAM BF16 Oracle (resumable, SHA-256 verified):
+python3 tools/bf16_oracle.py --dense-dir mlx-e8-n8-37995d60 --output build/bf16.npz
+# Full-vocabulary FP64 QuantMark KL & 32/32 Top-1 gate:
 python3 tests/fidelity.py build/bf16.npz build/e8.npz
 ```
 
@@ -106,4 +112,4 @@ NPZ fields: `revision` (scalar string), `variant` (`BF16` for the reference, oth
 
 ## Remaining work
 
-Validate all 56 layers, vocabulary head and actual completions. `complete.py` is raw completion, not a chat template. `eval` accepts one whitespace-separated ID sequence per line on stdin and returns one binary FP32 logit vector per sequence. `generate LIMIT ID...` emits greedy IDs until the limit or EOS. Prefill currently steps through each token; batched prefill, sparse selection beyond 2048 tokens and vision are not implemented. No full model speed or fidelity claim yet.
+Validate all 56 layers, vocabulary head and actual completions once all 139 shards finish, then run `tools/bf16_oracle.py` and `tests/fidelity.py` for the full-model QuantMark KL score. Prefill currently steps through each token; batched Metal 4 NAX prefill and vision are not implemented yet. No full model speed or fidelity claim yet.

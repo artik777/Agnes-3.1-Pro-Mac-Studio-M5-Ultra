@@ -3,7 +3,7 @@ FLAGS := -std=c++20 -O3 -Wall -Wextra -fobjc-arc -framework Metal -framework Fou
 WEIGHTS ?= mlx-e8-n8-37995d60
 PYTHON ?= python3
 DEPTH ?= 4
-.PHONY: all check check-stack unit bench bench-stack nax
+.PHONY: all check check-stack unit bench bench-stack nax test-sparse
 all: build/agnes_metal
 
 build:
@@ -14,6 +14,12 @@ build/agnes_metal: src/main.mm src/metal.hpp src/layer.hpp src/ngram.hpp | build
 
 build/nax: bench/nax.mm src/metal.hpp | build
 	$(CXX) $(FLAGS) $< -o $@
+
+build/test_sparse: tests/test_sparse.mm src/metal.hpp | build
+	$(CXX) $(FLAGS) $< -o $@
+
+test-sparse: build/test_sparse
+	./build/test_sparse $(WEIGHTS)
 
 nax: build/nax
 	./build/nax $(WEIGHTS)

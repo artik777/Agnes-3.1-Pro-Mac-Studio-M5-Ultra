@@ -44,26 +44,29 @@ void load(Weights &w,const char *dir,unsigned depth) {
 }
 
 struct Decoder {
+    unsigned maxCtx;
     Metal gpu;
     Weights weights{gpu};
+    Workspace ws;
     Buffer h=gpu.floats(10240), scores=gpu.floats(248320), table;
     std::unique_ptr<NGram> ple;
     std::vector<std::unique_ptr<DecoderLayer>> layers;
     unsigned pos=0;
     size_t bodySize=0;
 
-    Decoder(const char *dir,unsigned depth) {
+    Decoder(const char *dir,unsigned depth,unsigned ctx=4096) : maxCtx(ctx), ws(gpu,ctx) {
+        require(ctx>=64 && ctx<=65536,"Context limit must be 64..65536");
         load(weights,dir,depth);
         table=weights.get("model.language_model.embed_tokens.weight",@[@248320,@2560]);
         if (depth>=2) ple=std::make_unique<NGram>(weights);
         for (unsigned i=0;i<depth;++i) {
             @autoreleasepool {
-                layers.emplace_back(std::make_unique<DecoderLayer>(gpu,weights,i,h));
-                layers.back()->encode(nil,ple ? ple->embedding : nil);
+                layers.emplace_back(std::make_unique<DecoderLayer>(gpu,weights,ws,i,h,ctx));
+                layers.back()->encode(ple ? ple->embedding : nil);
             }
         }
         bodySize=gpu.program.size();
-        if (depth==56) layers.back()->finish(nil,scores);
+        if (depth==56) layers.back()->finish(scores);
         // Buffer copies now hold the dense weights. Retain the file mappings
         // backing NGram's row views, not all original source mappings.
         std::erase_if(weights.index,[](const auto &entry){return entry.first.find(".ngram_embedding.")==std::string::npos;});
@@ -78,10 +81,11 @@ struct Decoder {
                 memset(l->state.contents,0,l->state.length);
             }
             if (l->pleHistory) memset(l->pleHistory.contents,0,l->pleHistory.length);
+            if (l->idxRaw) memset(l->idxRaw.contents,0,l->idxRaw.length);
         }
     }
     void prompt(const std::vector<unsigned> &ids,bool head) {
-        require(!ids.empty() && ids.size()<=2048,"Expected 1..2048 IDs per prompt");
+        require(!ids.empty() && ids.size()<=maxCtx,"Prompt exceeds configured context");
         for (size_t j=0;j<ids.size();++j) step(ids[j],head && j+1==ids.size());
     }
     void writeVector(Buffer buf) {
@@ -92,12 +96,13 @@ struct Decoder {
     }
     double step(unsigned token,bool head=false) {
         @autoreleasepool {
-            require(pos<2048,"2048-token context limit");
+            require(pos<maxCtx,"Context limit reached");
             if (ple) ple->lookup(token);
             auto cb=[gpu.queue commandBuffer];
-            auto e=[cb computeCommandEncoder];
+            auto e=[cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
             require(e!=nil,"Cannot create Metal command encoder");
             gpu.run(e,"embed",10240/32,{table,h},&token);
+            [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
             require(!head || layers.size()==56,"Logits require all layers");
             gpu.replay(e,pos,head ? gpu.program.size() : bodySize);
             [e endEncoding];
@@ -123,13 +128,15 @@ int main(int argc,char **argv) {
     @autoreleasepool {
         try {
             require(argc>=3,"usage: agnes_metal WEIGHTS MODE [ARGS]");
+            unsigned ctx=4096;
+            if (const char *env=getenv("AGNES_CTX")) ctx=parse(env,65536);
             std::string mode=argv[2];
             if (mode=="eval" || mode=="hidden") {
                 bool full=mode=="eval";
                 require(argc==(full?3:4),"eval takes no args; hidden takes a depth. Feed one prompt per line on stdin");
                 unsigned depth=full?56:parse(argv[3],56);
                 require(depth>0,"Expected positive depth");
-                Decoder d(argv[1],depth);
+                Decoder d(argv[1],depth,ctx);
                 std::string line;
                 while (std::getline(std::cin,line)) {
                     std::istringstream input(line);
@@ -142,18 +149,64 @@ int main(int argc,char **argv) {
                 require(d.pos>0,"Missing prompts");
                 return 0;
             }
+            if (mode=="profile") {
+                unsigned depth=argc>=4 ? parse(argv[3],56) : 4;
+                Decoder d(argv[1],depth);
+                for (unsigned t:{248044u,42u,100u,101u}) d.step(t);
+                // Measure each barrier-delimited stage over 40 runs in one CB.
+                size_t i=0;
+                double sumUs=0;
+                std::map<std::string,double> byName;
+                while (i<d.bodySize) {
+                    size_t j=i;
+                    std::string tag;
+                    while (j<d.bodySize && !d.gpu.program[j].barrier) {
+                        if (!tag.empty()) tag+="+";
+                        tag+=d.gpu.program[j].label;
+                        ++j;
+                    }
+                    if (j>i) {
+                        auto runStage=[&](int reps){
+                            @autoreleasepool {
+                                auto cb=[d.gpu.queue commandBuffer];
+                                auto e=[cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                                for (int r=0;r<reps;++r) {
+                                    Pipeline last=nil;
+                                    for (size_t k=i;k<j;++k) d.gpu.program[k].encode(e,d.pos-1,&last);
+                                    [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                                }
+                                [e endEncoding];
+                                [cb commit];
+                                [cb waitUntilCompleted];
+                                return (cb.GPUEndTime-cb.GPUStartTime)*1e6/reps;
+                            }
+                        };
+                        runStage(5);
+                        double us=runStage(40);
+                        sumUs+=us;
+                        byName[tag]+=us;
+                    }
+                    i=j+1;
+                }
+                std::vector<std::pair<double,std::string>> rows;
+                for (auto &[k,v]:byName) rows.push_back({v,k});
+                std::sort(rows.rbegin(),rows.rend());
+                std::cout<<"Stage profile ("<<depth<<" layers), sum="<<sumUs<<" us:\n";
+                for (auto &[v,k]:rows) std::cout<<"  "<<v<<" us  ("<<(100.*v/sumUs)<<"%)  "<<k<<"\n";
+                return 0;
+            }
             require(argc>=4,"Expected token IDs");
             bool partial=mode=="stack" || mode=="speed";
             bool full=mode=="generate" || mode=="logits";
             require(partial || full || mode=="trace" || mode=="bench","Invalid mode");
             unsigned depth=full ? 56 : (partial ? parse(argv[3],56) : 1);
-            unsigned limit=mode=="generate" ? parse(argv[3],2048) : 1;
+            unsigned limit=mode=="generate" ? parse(argv[3],ctx) : 1;
             int start=partial || mode=="generate" ? 4 : 3;
             require(argc>start && depth>0 && limit>0,"Expected positive depth/limit and input IDs");
             std::vector<unsigned> tokens;
             for (int i=start;i<argc;++i) tokens.push_back(parse(argv[i],248319));
-            require(tokens.size()+limit-1<=2048,"Context exceeds 2048 tokens");
-            Decoder d(argv[1],depth);
+            require(tokens.size()+limit-1<=ctx,"Context exceeds configured limit");
+            Decoder d(argv[1],depth,ctx);
             if (full) {
                 d.prompt(tokens,true);
                 auto logits=static_cast<const float*>(d.scores.contents);
@@ -174,7 +227,7 @@ int main(int argc,char **argv) {
                 out.close();
                 require(out.good(),"Writing trace failed");
             } else {
-                require(tokens.size()*26<=2048,"Benchmark exceeds 2048 tokens");
+                require(tokens.size()*26<=ctx,"Benchmark exceeds configured context");
                 for (auto t:tokens) d.step(t);
                 auto begin=std::chrono::steady_clock::now();
                 double us=0;
