@@ -17,6 +17,8 @@ def main():
     cli.add_argument('--ctx',type=int,default=4096)
     cli.add_argument('--chat',action='store_true',help='wrap prompt in Agnes ChatML tags')
     cli.add_argument('--no-think',action='store_true',help='skip thinking block in --chat mode')
+    cli.add_argument('--q8-dense',type=int,nargs='?',const=1,default=0,choices=(0,1,2),
+                     help='0=BF16 dense, 1=all dense+LM head Q8, 2=selective Q8 (keep HC/PLE/KV/LM head BF16)')
     cli.add_argument('--ids-only',action='store_true')
     args = cli.parse_args()
     path = Path('build/tokenizer.json')
@@ -40,9 +42,9 @@ def main():
         return
     if not (args.weights/'archive.json').is_file():
         cli.error('Incomplete archive; wait for packing to finish')
-    env = dict(os.environ,AGNES_CTX=str(args.ctx))
+    env = dict(os.environ,AGNES_CTX=str(args.ctx),AGNES_Q8_DENSE=str(args.q8_dense))
     t0 = time.monotonic()
-    first = None
+    first = last = None
     tokens = []
     proc = subprocess.Popen(['build/agnes_metal',str(args.weights),'generate',
                              str(args.limit),*map(str,ids)],
@@ -50,8 +52,10 @@ def main():
     prev_len = 0
     for line in proc.stdout:
         tok = int(line.strip())
+        now = time.monotonic()
         if first is None:
-            first = time.monotonic()
+            first = now
+        last = now
         tokens.append(tok)
         decoded = tokenizer.decode(tokens,skip_special_tokens=True)
         sys.stdout.write(decoded[prev_len:])
@@ -60,11 +64,10 @@ def main():
     rc = proc.wait()
     if rc:
         sys.exit(rc)
-    t1 = time.monotonic()
-    gen_dt = (t1 - first) if first is not None and len(tokens) > 1 else 0.0
+    gen_dt = (last - first) if first is not None and last is not None and len(tokens) > 1 else 0.0
     tps = (len(tokens) - 1) / gen_dt if gen_dt > 0 else 0.0
     print(f'\n\n[prompt={len(ids)} tok, generated={len(tokens)} tok, '
-          f'load+prompt={(first or t1)-t0:.2f}s, decode={tps:.2f} tok/s]',file=sys.stderr)
+          f'load+prompt={(first or time.monotonic())-t0:.2f}s, decode={tps:.2f} tok/s]',file=sys.stderr)
 
 
 if __name__=='__main__':

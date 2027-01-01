@@ -22,6 +22,14 @@ inline void require(bool ok, const std::string &msg) {
     if (!ok) throw std::runtime_error(msg);
 }
 
+struct Ref {
+    Buffer buf = nil;
+    NSUInteger off = 0;
+    Ref() = default;
+    Ref(Buffer b, NSUInteger o = 0) : buf(b), off(o) {}
+    explicit operator bool() const { return buf != nil; }
+};
+
 // Compile static bindings once. The only varying scalar arguments are
 // token id, position and visible KV length; no weight lookup in the hot path.
 enum class Param { None, Fixed, Position, Count, ScoreCount, RowsWidth, BlockScore, BlockTopK, BlockBarrier };
@@ -29,6 +37,7 @@ struct Dispatch {
     std::string label;
     Pipeline pipeline;
     std::array<Buffer,12> buffers{};
+    std::array<NSUInteger,12> offsets{};
     unsigned n, groups, threads;
     std::array<unsigned,2> value{};
     Param param;
@@ -49,8 +58,7 @@ struct Dispatch {
             [e setComputePipelineState:pipeline];
             if (last) *last=pipeline;
         }
-        static constexpr NSUInteger zeros[12]={};
-        [e setBuffers:buffers.data() offsets:zeros withRange:NSMakeRange(0,n)];
+        [e setBuffers:buffers.data() offsets:offsets.data() withRange:NSMakeRange(0,n)];
         unsigned total=groups;
         if (param==Param::RowsWidth) {
             [e setBytes:value.data() length:8 atIndex:n];
@@ -84,7 +92,7 @@ struct Metal {
         require(source != nil, "Missing shader: "s+shader.UTF8String);
         MTLCompileOptions *opts = [MTLCompileOptions new];
         opts.languageVersion = MTLLanguageVersion4_0;
-        opts.mathMode = MTLMathModeSafe;
+        opts.mathMode = MTLMathModeFast;
         library = [device newLibraryWithSource:source options:opts error:&err];
         if (!library) throw std::runtime_error(err.localizedDescription.UTF8String);
         for (NSString *name in library.functionNames) {
@@ -103,7 +111,7 @@ struct Metal {
     }
 
     void run(Encoder enc, const char *name, unsigned groups,
-             std::initializer_list<Buffer> args, const unsigned *scalar = nullptr, Param param=Param::None) {
+             std::initializer_list<Ref> args, const unsigned *scalar = nullptr, Param param=Param::None) {
         Dispatch d{};
         d.pipeline=pipelines.at(name);
         d.groups=groups;
@@ -111,12 +119,12 @@ struct Metal {
         d.param=scalar ? Param::Fixed : param;
         d.value[0]=scalar ? *scalar : 0;
         require(args.size()<=d.buffers.size(),"Too many Metal arguments");
-        for (Buffer b:args) d.buffers[d.n++]=b;
+        for (Ref r:args) { d.buffers[d.n]=r.buf; d.offsets[d.n++]=r.off; }
         if (enc) d.encode(enc,0);
         else program.push_back(d);
     }
     void dispatch(const char *name, unsigned groups, unsigned threads,
-                  std::initializer_list<Buffer> args, Param param=Param::None,
+                  std::initializer_list<Ref> args, Param param=Param::None,
                   unsigned v0=0, unsigned v1=0) {
         Dispatch d{};
         d.label=name;
@@ -126,7 +134,7 @@ struct Metal {
         d.param=param;
         d.value={v0,v1};
         require(args.size()<=d.buffers.size(),"Too many Metal arguments");
-        for (Buffer b:args) d.buffers[d.n++]=b;
+        for (Ref r:args) { d.buffers[d.n]=r.buf; d.offsets[d.n++]=r.off; }
         program.push_back(d);
     }
     void barrier(bool sparseOnly=false) {
@@ -147,11 +155,65 @@ struct Metal {
 // file-backed views (N-gram table) are mmap'd lazily on demand.
 struct Weights {
     struct Entry { std::string path; NSDictionary *desc; size_t base; size_t fileSize; };
+    struct Span { std::string path; size_t offset; size_t length; };
     Metal &gpu;
     std::map<std::string, Entry> index;
-    std::map<std::string, Buffer> buffers;
+    std::map<std::string, Ref> refs;
+    std::map<std::string, std::pair<Ref, Ref>> q8Refs;
     std::map<std::string, NSData *> mapped;
+    std::vector<Buffer> slabs;
+    struct Pool { Buffer slab = nil; size_t used = 0, cap = 0, chunk; };
+    Pool densePool{nil, 0, 0, 2ull << 30}, expertPool{nil, 0, 0, 16ull << 30};
     size_t totalBytes = 0;
+    Buffer stageBuf = nil;
+
+    Ref allocSlab(size_t bytes) {
+        size_t aligned = (bytes + 255ull) & ~255ull;
+        Pool &pool = aligned >= (256ull << 20) ? expertPool : densePool;
+        if (!pool.slab || pool.used + aligned > pool.cap) {
+            size_t cap = std::max(aligned, pool.chunk);
+            if (totalBytes + cap > (175ull << 30)) cap = aligned;
+            require(totalBytes + cap <= (175ull << 30), "Safety cap: GPU allocation would exceed 175 GiB");
+            pool.slab = [gpu.device newBufferWithLength:cap options:MTLResourceStorageModeShared];
+            require(pool.slab != nil, "Cannot allocate weight slab");
+            // Stripe 16 KiB pages across both M5 Ultra dies via 80-core GPU before CPU pread().
+            if (gpu.pipelines.contains("touch_slab")) {
+                @autoreleasepool {
+                    uint32_t pages = uint32_t((cap + 16383ull) >> 14);
+                    auto cb = [gpu.queue commandBuffer];
+                    auto e = [cb computeCommandEncoder];
+                    [e setComputePipelineState:gpu.pipelines.at("touch_slab")];
+                    [e setBuffer:pool.slab offset:0 atIndex:0];
+                    [e setBytes:&pages length:4 atIndex:1];
+                    [e dispatchThreadgroups:MTLSizeMake((pages + 255u) / 256u, 1, 1)
+                      threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                    [e endEncoding];
+                    [cb commit];
+                    [cb waitUntilCompleted];
+                }
+            }
+            slabs.push_back(pool.slab);
+            totalBytes += cap;
+            pool.used = 0;
+            pool.cap = cap;
+        }
+        Ref r{pool.slab, NSUInteger(pool.used)};
+        pool.used += aligned;
+        return r;
+    }
+    static void readSpan(const Span &s, uint8_t *dst) {
+        int fd = open(s.path.c_str(), O_RDONLY);
+        require(fd >= 0, "Cannot open shard: " + s.path);
+        fcntl(fd, F_NOCACHE, 1);
+        size_t got = 0;
+        while (got < s.length) {
+            size_t chunk = std::min(s.length - got, size_t(64u << 20));
+            ssize_t r = pread(fd, dst + got, chunk, off_t(s.offset + got));
+            require(r > 0, "Short tensor read: " + s.path);
+            got += size_t(r);
+        }
+        close(fd);
+    }
 
     explicit Weights(Metal &m) : gpu(m) {}
     void add(NSString *path) {
@@ -178,7 +240,6 @@ struct Weights {
             require(index.emplace(key.UTF8String, Entry{p, items[key], 8 + size_t(n), size_t(fsz)}).second, "Duplicate tensor");
         }
     }
-    struct Span { std::string path; size_t offset; size_t length; };
     Span locate(const std::string &name, NSArray *shape, NSString *type) {
         require(index.contains(name), "Missing tensor: " + name);
         const auto &[path, d, base, fsz] = index.at(name);
@@ -203,28 +264,60 @@ struct Weights {
         }
         return {static_cast<const uint8_t *>(it->second.bytes) + s.offset, s.length};
     }
+    Ref getRef(const std::string &name, NSArray *shape, NSString *type = @"BF16") {
+        auto s = locate(name, shape, type);
+        if (auto it = refs.find(name); it != refs.end()) return it->second;
+        Ref r = allocSlab(s.length);
+        readSpan(s, static_cast<uint8_t *>(r.buf.contents) + r.off);
+        refs.emplace(name, r);
+        return r;
+    }
+    // Keep Buffer-returning get() for standalone benches/tests.
     Buffer get(const std::string &name, NSArray *shape, NSString *type = @"BF16") {
         auto s = locate(name, shape, type);
-        if (auto it = buffers.find(name); it != buffers.end()) return it->second;
-        // Hard safety guard well below M5 Ultra's 240 GiB wired GPU limit (never risk swap/OOM).
+        if (auto it = refs.find(name); it != refs.end() && it->second.off == 0) return it->second.buf;
         require(totalBytes + s.length <= (180ull << 30), "Safety cap: GPU allocation would exceed 180 GiB");
         Buffer b = [gpu.device newBufferWithLength:s.length options:MTLResourceStorageModeShared];
         require(b != nil, "Cannot allocate: " + name);
-        int fd = open(s.path.c_str(), O_RDONLY);
-        require(fd >= 0, "Cannot open shard: " + s.path);
-        fcntl(fd, F_NOCACHE, 1);
-        auto *dst = static_cast<uint8_t *>(b.contents);
-        size_t got = 0;
-        while (got < s.length) {
-            size_t chunk = std::min(s.length - got, size_t(64u << 20));
-            ssize_t r = pread(fd, dst + got, chunk, off_t(s.offset + got));
-            require(r > 0, "Short tensor read: " + name);
-            got += size_t(r);
-        }
-        close(fd);
+        readSpan(s, static_cast<uint8_t *>(b.contents));
         totalBytes += s.length;
-        buffers.emplace(name, b);
+        slabs.push_back(b);
+        refs.emplace(name, Ref{b, 0});
         return b;
     }
+    // On-load GPU BF16 -> Q8 G64 quantization with interleaved half2 {scale, bias}.
+    std::pair<Ref, Ref> getQ8(const std::string &name, unsigned rows, unsigned width) {
+        if (auto it = q8Refs.find(name); it != q8Refs.end()) return it->second;
+        auto s = locate(name, @[@(rows), @(width)], @"BF16");
+        require(width % 64u == 0, "Q8 width must be multiple of 64: " + name);
+        if (!stageBuf || stageBuf.length < s.length) {
+            stageBuf = [gpu.device newBufferWithLength:s.length options:MTLResourceStorageModeShared];
+            require(stageBuf != nil, "Cannot allocate Q8 staging buffer");
+        }
+        readSpan(s, static_cast<uint8_t *>(stageBuf.contents));
+        size_t elems = size_t(rows) * width;
+        size_t groups = elems / 64u;
+        Ref q = allocSlab(elems);
+        Ref sb = allocSlab(groups * 4u);
+        @autoreleasepool {
+            auto cb = [gpu.queue commandBuffer];
+            auto e = [cb computeCommandEncoder];
+            [e setComputePipelineState:gpu.pipelines.at("quantize_bf16_q8")];
+            [e setBuffer:stageBuf offset:0 atIndex:0];
+            [e setBuffer:q.buf offset:q.off atIndex:1];
+            [e setBuffer:sb.buf offset:sb.off atIndex:2];
+            uint32_t ng = uint32_t(groups);
+            [e setBytes:&ng length:4 atIndex:3];
+            [e dispatchThreadgroups:MTLSizeMake((ng + 7u) / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [e endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            require(!cb.error, "GPU Q8 quantization failed: " + name);
+        }
+        auto pair = std::make_pair(q, sb);
+        q8Refs.emplace(name, pair);
+        return pair;
+    }
+    void releaseStaging() { stageBuf = nil; }
 };
 } // namespace agnes

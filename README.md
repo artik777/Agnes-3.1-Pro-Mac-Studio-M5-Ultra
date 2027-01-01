@@ -110,14 +110,19 @@ NPZ fields: `revision` (scalar string), `variant` (`BF16` for the reference, oth
 
 **Layer-0 experiment only:** `python3 tests/pack_trial.py build/raw` takes verified original shards 35/36 and reuses the E8 embedding shard. `make check WEIGHTS=build/e8-fp16-trial` exercises the FP16-metadata decode kernel. Casting the original BF16 expert weights to FP16 before affine Q8 packing reduced mean routed relative L2 from 0.7172% to 0.5563% at G64 on the six development tokens, without increasing the payload. This is not a full-model KL measurement. The baseline archive and standalone NAX tests still use BF16 metadata.
 
-## Full 56-layer E8-N8 verification (first end-to-end run)
+## Full 56-layer E8-N8 verification & Wave 3 speedups
 
-The loader streams non-N-gram GPU tensors directly into `MTLResourceStorageModeShared` via `pread` + `F_NOCACHE` (avoiding macOS page-cache double buffering, with a hard 180 GiB safety cap) while keeping the ~55 GiB N-gram table file-backed.
+The loader streams non-N-gram GPU tensors directly into two contiguous `MTLResourceStorageModeShared` slab pools (`densePool` 2 GiB + `expertPool` 16 GiB, hard-capped at 175 GiB, pre-striped across both M5 Ultra dies via `touch_slab`) using `pread` + `F_NOCACHE`. The ~55 GiB N-gram table stays file-backed and fetches 48 tiny spans per token (16 heads × `{q, scales, biases}`) concurrently via GCD `dispatch_apply(48)` in **`0.20 ms/tok`**.
 
 - `python3 tests/smoke.py mlx-e8-n8-37995d60`: **15.60 s** including load, **149.0 GiB** peak RSS (**0 swaps**), finite distinct outputs, bit-exact A/B/A reset parity across all 56 layers + 248,320-vocab LM head (`'The capital of France is'` -> `' Paris'`, `'The opposite of up is'` -> `' down'`).
-- `python3 complete.py --chat --no-think --limit 96 '...'`: coherent 86-token answer with clean EOS stop, **`31.46 tok/s`** C=1 decode (`31.8 ms/tok`, `~405 GB/s` effective across `12.89 GB` active weights/step — next target is contiguous slab containers to reach 850–900+ GB/s).
+- **Baseline BF16-dense (`--q8-dense 0`, 12.89 GB active/tok):** `31.46 tok/s` (`149 GiB` RSS, `0` swaps).
+- **Wave 3 Q8-dense (`--q8-dense 1`, 8.47 GB active/tok, on-load GPU BF16→Q8 G64 `half2` `{scale, bias}`):**
+  - **`75.37 tok/s` real end-to-end C=1 decode** (`13.27 ms/tok` wall including LM head, 48-way parallel N-gram `0.20 ms`, encode `0.44 ms`, and Python tokenizer streaming; **`82.28 tok/s` / `12.15 ms/tok` GPU** — **`~697 GB/s`** sustained across all 56 layers + 248K LM head, **no drafter**!).
+  - **`135.0 GiB` peak RSS (`0` swaps)**, ~121 GiB RAM free.
+  - Isolated `q8_linear2` kernel microbench on `248320×6144`: **`927.8 GB/s`** (pure `i8_u4`: **`1,170.6 GB/s`**).
+  - Full-vocab 32-prompt FP64 agreement of `--q8-dense 1` vs BF16-dense `build/e8.npz`: `Mean Forward KL = 0.009420 nats` (`99.06%`, `31/32` Top-1). Note: this is vs `E8-N8`, not yet vs full upstream BF16.
 - `python3 tests/export.py mlx-e8-n8-37995d60 --output build/e8.npz`: exported all 32 frozen QuantMark prompts (618 tokens) in **32.32 s** (`146.1 GiB` peak RSS, 0 swaps).
 
 ## Remaining work
 
-Run `tools/bf16_oracle.py` and `tests/fidelity.py` for the full-model QuantMark KL & 32/32 Top-1 score, pack weights into contiguous aligned slab buffers (for stable 850–900+ GB/s M5 Ultra dual-die bandwidth), add batched Metal 4 NAX prefill, and evaluate E8-N8 LS2 + dense-layer mixed-precision candidates. Vision is not implemented yet.
+Run `tools/bf16_oracle.py` and `tests/fidelity.py` for the true upstream BF16 QuantMark KL & 32/32 Top-1 score, investigate RHT-64 / mixed-precision dense recipes to push `--q8-dense` agreement above 99.96% (`32/32` Top-1), add batched Metal 4 NAX prefill + prompt-lookup/speculative decode, and eventually plug in a DFlash/MTP drafter when available. Vision is not implemented yet.

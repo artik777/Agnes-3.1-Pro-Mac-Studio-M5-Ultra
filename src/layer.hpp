@@ -26,6 +26,7 @@ struct DecoderLayer {
     std::string prefix;
     unsigned index;
     bool global;
+    int q8Mode; // 0=BF16 dense, 1=all dense+LM head Q8, 2=selective Q8 (HC/PLE/KV/LM head BF16)
     Buffer h;
     Buffer history = global ? nil : gpu.floats(3*10240), state = global ? nil : gpu.floats(48*128*128);
     Buffer pleHistory = index==1 ? gpu.floats(9*10240) : nil;
@@ -33,10 +34,10 @@ struct DecoderLayer {
     // Per-layer outputs kept for trace/stack verification.
     Buffer attention = gpu.floats(2560), ids = gpu.floats(10), probs = gpu.floats(10), moe = gpu.floats(2560);
 
-    DecoderLayer(Metal &m, Weights &w, Workspace &work, unsigned i, Buffer hidden, unsigned maxCtx)
+    DecoderLayer(Metal &m, Weights &w, Workspace &work, unsigned i, Buffer hidden, unsigned maxCtx, int q8=0)
         : gpu(m), weights(w), ws(work),
           prefix("model.language_model.layers."+std::to_string(i)+"."),
-          index(i), global(i%4==3), h(hidden),
+          index(i), global(i%4==3), q8Mode(q8), h(hidden),
           keys(global ? gpu.floats(size_t(maxCtx)*512u) : nil),
           values(global ? gpu.floats(size_t(maxCtx)*512u) : nil),
           idxRaw(global ? gpu.floats(4*128) : nil),
@@ -48,32 +49,50 @@ struct DecoderLayer {
         if (pleHistory) memset(pleHistory.contents,0,pleHistory.length);
         if (idxRaw) memset(idxRaw.contents,0,idxRaw.length);
     }
-    void linear(const std::string &key, Buffer in, Buffer out, const char *kernel="linear2") {
+    void linear(const std::string &key, Buffer in, Buffer out, bool allowQ8=true) {
         unsigned width = unsigned(in.length/4), rows = unsigned(out.length/4);
-        auto w = weights.get(prefix+key+".weight",@[@(rows),@(width)]);
-        gpu.dispatch(kernel,(rows+15u)/16u,256,{w,in,out},Param::RowsWidth,rows,width);
+        if (q8Mode > 0 && allowQ8 && rows >= 512u && width % 64u == 0u) {
+            auto [q, sb] = weights.getQ8(prefix+key+".weight",rows,width);
+            gpu.dispatch("q8_linear2",(rows+15u)/16u,256,{q,sb,in,out},Param::RowsWidth,rows,width);
+        } else {
+            auto w = weights.getRef(prefix+key+".weight",@[@(rows),@(width)]);
+            gpu.dispatch("linear2",(rows+15u)/16u,256,{w,in,out},Param::RowsWidth,rows,width);
+        }
     }
     void linearInject(const std::string &key, Buffer in, Buffer out) {
         unsigned width = unsigned(in.length/4), rows = unsigned(out.length/4);
-        auto w = weights.get(prefix+key+".weight",@[@(rows),@(width)]);
-        gpu.dispatch("linear2_inject",(rows+7u)/8u,128,{w,in,out,h,ws.injection},Param::RowsWidth,rows,width);
+        if (q8Mode > 0) {
+            auto [q, sb] = weights.getQ8(prefix+key+".weight",rows,width);
+            gpu.dispatch("q8_linear2_inject",(rows+7u)/8u,128,{q,sb,in,out,h,ws.injection},Param::RowsWidth,rows,width);
+        } else {
+            auto w = weights.getRef(prefix+key+".weight",@[@(rows),@(width)]);
+            gpu.dispatch("linear2_inject",(rows+7u)/8u,128,{w,in,out,h,ws.injection},Param::RowsWidth,rows,width);
+        }
     }
     void hyper(const std::string &p) {
-        auto w = weights.get(prefix+p+"hc_norm.weight",@[@10240]);
-        auto downW = weights.get(prefix+p+"input_mix_weight_down.weight",@[@320,@10240]);
-        auto injW = weights.get(prefix+p+"block_inject_weight.weight",@[@4,@10240]);
-        auto upW = weights.get(prefix+p+"input_mix_weight_up.weight",@[@10240,@320]);
+        auto w = weights.getRef(prefix+p+"hc_norm.weight",@[@10240]);
+        auto injW = weights.getRef(prefix+p+"block_inject_weight.weight",@[@4,@10240]);
         gpu.dispatch("hc_norm",4,256,{h,w,ws.norm});
         gpu.barrier();
-        gpu.dispatch("hc_down_inject",324,256,{downW,injW,ws.norm,ws.low,ws.injection});
-        gpu.barrier();
-        gpu.dispatch("hc_up_mix",2560/8,256,{upW,ws.low,ws.norm,ws.x});
+        if (q8Mode == 1) {
+            auto [dq, dsb] = weights.getQ8(prefix+p+"input_mix_weight_down.weight",320,10240);
+            auto [uq, usb] = weights.getQ8(prefix+p+"input_mix_weight_up.weight",10240,320);
+            gpu.dispatch("q8_hc_down_inject",324,256,{dq,dsb,injW,ws.norm,ws.low,ws.injection});
+            gpu.barrier();
+            gpu.dispatch("q8_hc_up_mix",2560/8,256,{uq,usb,ws.low,ws.norm,ws.x});
+        } else {
+            auto downW = weights.getRef(prefix+p+"input_mix_weight_down.weight",@[@320,@10240]);
+            auto upW = weights.getRef(prefix+p+"input_mix_weight_up.weight",@[@10240,@320]);
+            gpu.dispatch("hc_down_inject",324,256,{downW,injW,ws.norm,ws.low,ws.injection});
+            gpu.barrier();
+            gpu.dispatch("hc_up_mix",2560/8,256,{upW,ws.low,ws.norm,ws.x});
+        }
         gpu.barrier();
     }
     void lexical(Buffer embedding) {
-        auto gain=[&](const char *name){return weights.get(prefix+"ple.norm_"+name+".weight",@[@10240]);};
-        linear("ple.key_proj",embedding,ws.mix);
-        linear("ple.value_proj",embedding,ws.x);
+        auto gain=[&](const char *name){return weights.getRef(prefix+"ple.norm_"+name+".weight",@[@10240]);};
+        linear("ple.key_proj",embedding,ws.mix,q8Mode==1);
+        linear("ple.value_proj",embedding,ws.x,q8Mode==1);
         gpu.dispatch("hc_norm",4,256,{h,gain("query"),ws.qkv});
         gpu.barrier();
         gpu.dispatch("hc_norm",4,256,{ws.mix,gain("key"),ws.norm});
@@ -82,21 +101,21 @@ struct DecoderLayer {
         gpu.barrier();
         gpu.dispatch("hc_norm",4,256,{ws.mix,gain("conv"),ws.norm});
         gpu.barrier();
-        auto taps=weights.get(prefix+"ple.conv1d.weight",@[@10240,@1,@4]);
+        auto taps=weights.getRef(prefix+"ple.conv1d.weight",@[@10240,@1,@4]);
         gpu.dispatch("ple_add",10240/256,256,{h,ws.mix,ws.norm,taps,pleHistory},Param::Position);
         gpu.barrier();
     }
     void fullAttention() {
         // Dense below 2052 tokens; QSA top-512 4-token blocks + tail above.
         linear("self_attn.q_proj",ws.x,ws.qg);
-        linear("self_attn.k_proj",ws.x,ws.k);
-        linear("self_attn.v_proj",ws.x,ws.v);
-        linear("self_attn.indexer.index_qk_proj",ws.x,ws.idxQk);
+        linear("self_attn.k_proj",ws.x,ws.k,q8Mode==1);
+        linear("self_attn.v_proj",ws.x,ws.v,q8Mode==1);
+        linear("self_attn.indexer.index_qk_proj",ws.x,ws.idxQk,false); // keep sparse indexer BF16
         gpu.barrier();
-        auto qw=weights.get(prefix+"self_attn.q_norm.weight",@[@256]);
-        auto kw=weights.get(prefix+"self_attn.k_norm.weight",@[@256]);
-        auto iqw=weights.get(prefix+"self_attn.indexer.q_layernorm.weight",@[@128]);
-        auto ikw=weights.get(prefix+"self_attn.indexer.k_layernorm.weight",@[@128]);
+        auto qw=weights.getRef(prefix+"self_attn.q_norm.weight",@[@256]);
+        auto kw=weights.getRef(prefix+"self_attn.k_norm.weight",@[@256]);
+        auto iqw=weights.getRef(prefix+"self_attn.indexer.q_layernorm.weight",@[@128]);
+        auto ikw=weights.getRef(prefix+"self_attn.indexer.k_layernorm.weight",@[@128]);
         gpu.dispatch("global_qk",26,32,{ws.qg,ws.k,ws.v,qw,kw,keys,values},Param::Position);
         gpu.dispatch("indexer_qk",5,32,{ws.idxQk,iqw,ikw,idxRaw,idxBlocks},Param::Position);
         gpu.barrier();
@@ -113,13 +132,13 @@ struct DecoderLayer {
         const std::string p = "linear_attn.";
         linear(p+"in_proj_qkv",ws.x,ws.qkv);
         linear(p+"in_proj_z",ws.x,ws.z);
-        linear(p+"in_proj_a",ws.x,ws.a);
-        linear(p+"in_proj_b",ws.x,ws.b);
+        linear(p+"in_proj_a",ws.x,ws.a,false);
+        linear(p+"in_proj_b",ws.x,ws.b,false);
         gpu.barrier();
-        auto taps = weights.get(prefix+p+"conv1d.weight",@[@10240,@1,@4]);
-        auto alog = weights.get(prefix+p+"A_log",@[@48]);
-        auto bias = weights.get(prefix+p+"dt_bias",@[@48]);
-        auto gain = weights.get(prefix+p+"norm.weight",@[@128]);
+        auto taps = weights.getRef(prefix+p+"conv1d.weight",@[@10240,@1,@4]);
+        auto alog = weights.getRef(prefix+p+"A_log",@[@48]);
+        auto bias = weights.getRef(prefix+p+"dt_bias",@[@48]);
+        auto gain = weights.getRef(prefix+p+"norm.weight",@[@128]);
         gpu.dispatch("conv",10240/256,256,{ws.qkv,history,taps});
         gpu.barrier();
         gpu.dispatch("delta",6144/8,256,{ws.qkv,ws.a,ws.b,alog,bias,state,ws.recurrent});
@@ -134,13 +153,13 @@ struct DecoderLayer {
         unsigned rows = down ? 2560 : 1280, width = down ? 640 : 2560;
         auto desc = weights.index.at(p).desc;
         unsigned bits = [desc[@"shape"] isEqual:@[@512,@(rows),@(width/4)]] ? 8 : 6;
-        auto w = weights.get(p,@[@512,@(rows),@(width*bits/32)],@"U32");
+        auto w = weights.getRef(p,@[@512,@(rows),@(width*bits/32)],@"U32");
         NSArray *shape = @[@512,@(rows),@(width/64)];
         auto meta = weights.index.at(p+".scales").desc;
         bool fp16 = bits==8 && [meta[@"dtype"] isEqual:@"F16"];
         NSString *dtype = fp16 ? @"F16" : @"BF16";
-        auto s = weights.get(p+".scales",shape,dtype);
-        auto bias = weights.get(p+".biases",shape,dtype);
+        auto s = weights.getRef(p+".scales",shape,dtype);
+        auto bias = weights.getRef(p+".biases",shape,dtype);
         auto name = (down ? "expert_down"s : "expert_up"s)+std::to_string(bits)+(fp16 ? "half" : "bfloat");
         if (down) {
             gpu.dispatch(name.c_str(),2560/4,128,{w,s,bias,ids,probs,ws.mid,ws.sharedGate,moe,h,ws.injection});
@@ -149,11 +168,18 @@ struct DecoderLayer {
         }
     }
     void feedForward() {
-        auto sgW = weights.get(prefix+"mlp.shared_expert.gate_proj.weight",@[@640,@2560]);
-        auto suW = weights.get(prefix+"mlp.shared_expert.up_proj.weight",@[@640,@2560]);
-        linear("mlp.gate",ws.x,ws.logits);
-        linear("mlp.shared_expert_gate",ws.x,ws.sharedGate);
-        gpu.dispatch("linear_swiglu",640/8,256,{sgW,suW,ws.x,ws.gate});
+        // Keep router gate and shared_expert_gate in untouched BF16.
+        linear("mlp.gate",ws.x,ws.logits,false);
+        linear("mlp.shared_expert_gate",ws.x,ws.sharedGate,false);
+        if (q8Mode > 0) {
+            auto [gq, gsb] = weights.getQ8(prefix+"mlp.shared_expert.gate_proj.weight",640,2560);
+            auto [uq, usb] = weights.getQ8(prefix+"mlp.shared_expert.up_proj.weight",640,2560);
+            gpu.dispatch("q8_linear_swiglu",640/8,256,{gq,gsb,uq,usb,ws.x,ws.gate});
+        } else {
+            auto sgW = weights.getRef(prefix+"mlp.shared_expert.gate_proj.weight",@[@640,@2560]);
+            auto suW = weights.getRef(prefix+"mlp.shared_expert.up_proj.weight",@[@640,@2560]);
+            gpu.dispatch("linear_swiglu",640/8,256,{sgW,suW,ws.x,ws.gate});
+        }
         gpu.barrier();
         gpu.dispatch("route",1,32,{ws.logits,ids,probs});
         linear("mlp.shared_expert.down_proj",ws.gate,moe);
@@ -165,17 +191,28 @@ struct DecoderLayer {
     }
     void finish(Buffer output) {
         auto p="model.language_model.hyper_connection_mixer."s;
-        auto gain=weights.get(p+"hc_norm.weight",@[@10240]);
-        auto down=weights.get(p+"input_mix_weight_down.weight",@[@320,@10240]);
-        auto upW=weights.get(p+"input_mix_weight_up.weight",@[@10240,@320]);
-        auto head=weights.get("lm_head.weight",@[@248320,@2560]);
+        auto gain=weights.getRef(p+"hc_norm.weight",@[@10240]);
         gpu.dispatch("hc_norm",4,256,{h,gain,ws.norm});
         gpu.barrier();
-        gpu.dispatch("linear2_hc_down",320/16,256,{down,ws.norm,ws.low},Param::RowsWidth,320,10240);
-        gpu.barrier();
-        gpu.dispatch("hc_up_mix",2560/8,256,{upW,ws.low,ws.norm,ws.x});
-        gpu.barrier();
-        gpu.dispatch("linear2",(248320+15u)/16u,256,{head,ws.x,output},Param::RowsWidth,248320,2560);
+        if (q8Mode == 1) {
+            auto [dq, dsb] = weights.getQ8(p+"input_mix_weight_down.weight",320,10240);
+            auto [uq, usb] = weights.getQ8(p+"input_mix_weight_up.weight",10240,320);
+            auto [hq, hsb] = weights.getQ8("lm_head.weight",248320,2560);
+            gpu.dispatch("q8_hc_down_inject",320,256,{dq,dsb,gain,ws.norm,ws.low,ws.injection});
+            gpu.barrier();
+            gpu.dispatch("q8_hc_up_mix",2560/8,256,{uq,usb,ws.low,ws.norm,ws.x});
+            gpu.barrier();
+            gpu.dispatch("q8_linear2",(248320+15u)/16u,256,{hq,hsb,ws.x,output},Param::RowsWidth,248320,2560);
+        } else {
+            auto down=weights.getRef(p+"input_mix_weight_down.weight",@[@320,@10240]);
+            auto upW=weights.getRef(p+"input_mix_weight_up.weight",@[@10240,@320]);
+            auto head=weights.getRef("lm_head.weight",@[@248320,@2560]);
+            gpu.dispatch("linear2_hc_down",320/16,256,{down,ws.norm,ws.low},Param::RowsWidth,320,10240);
+            gpu.barrier();
+            gpu.dispatch("hc_up_mix",2560/8,256,{upW,ws.low,ws.norm,ws.x});
+            gpu.barrier();
+            gpu.dispatch("linear2",(248320+15u)/16u,256,{head,ws.x,output},Param::RowsWidth,248320,2560);
+        }
     }
     void encode(Buffer embedding) {
         if (index==1) lexical(embedding);

@@ -93,19 +93,19 @@ int main(int argc, char **argv) {
                 @autoreleasepool {
                     auto cb = [gpu.queue commandBuffer];
                     auto e = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
-                    Dispatch d1{"gqk", gpu.pipelines.at("global_qk"), {qg, k, v, qw, kw, keys, values}, 7, 26, 32, {pos, 0}, Param::Fixed, false};
-                    Dispatch d2{"iqk", gpu.pipelines.at("indexer_qk"), {idxQk, iqw, ikw, idxRaw, idxBlocks}, 5, 5, 32, {pos, 0}, Param::Fixed, false};
+                    Dispatch d1{"gqk", gpu.pipelines.at("global_qk"), {qg, k, v, qw, kw, keys, values}, {}, 7, 26, 32, {pos, 0}, Param::Fixed, false};
+                    Dispatch d2{"iqk", gpu.pipelines.at("indexer_qk"), {idxQk, iqw, ikw, idxRaw, idxBlocks}, {}, 5, 5, 32, {pos, 0}, Param::Fixed, false};
                     d1.encode(e, pos);
                     d2.encode(e, pos);
                     if (pos == N - 1) {
                         [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
-                        Dispatch d3{"isc", gpu.pipelines.at("indexer_score"), {idxQk, idxBlocks, idxScores}, 3, 1, 256, {}, Param::BlockScore, false};
+                        Dispatch d3{"isc", gpu.pipelines.at("indexer_score"), {idxQk, idxBlocks, idxScores}, {}, 3, 1, 256, {}, Param::BlockScore, false};
                         d3.encode(e, pos);
                         [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
-                        Dispatch d4{"itk", gpu.pipelines.at("indexer_topk"), {idxScores, idxSel}, 2, 1, 256, {}, Param::BlockTopK, false};
+                        Dispatch d4{"itk", gpu.pipelines.at("indexer_topk"), {idxScores, idxSel}, {}, 2, 1, 256, {}, Param::BlockTopK, false};
                         d4.encode(e, pos);
                         [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
-                        Dispatch d5{"ga", gpu.pipelines.at("global_attn"), {qg, keys, values, idxSel, out}, 5, 24, 256, {}, Param::Count, false};
+                        Dispatch d5{"ga", gpu.pipelines.at("global_attn"), {qg, keys, values, idxSel, out}, {}, 5, 24, 256, {}, Param::Count, false};
                         d5.encode(e, pos);
                     }
                     [e endEncoding];
