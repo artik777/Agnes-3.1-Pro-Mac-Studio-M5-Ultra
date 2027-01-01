@@ -313,9 +313,9 @@ struct Weights {
             [e setBuffer:stageBuf offset:0 atIndex:0];
             [e setBuffer:q.buf offset:q.off atIndex:1];
             [e setBuffer:sb.buf offset:sb.off atIndex:2];
-            uint32_t ng = uint32_t(groups);
-            [e setBytes:&ng length:4 atIndex:3];
-            [e dispatchThreadgroups:MTLSizeMake((ng + 7u) / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            uint32_t rg[2] = {rows, width / 64u};
+            [e setBytes:rg length:8 atIndex:3];
+            [e dispatchThreadgroups:MTLSizeMake((uint32_t(groups) + 7u) / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             [e endEncoding];
             [cb commit];
             [cb waitUntilCompleted];

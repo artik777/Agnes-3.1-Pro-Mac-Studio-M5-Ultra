@@ -23,7 +23,7 @@ struct DFlash2 {
     Buffer kTmp, vTmp; // [64, 1024] float
     Buffer dfX, dfH, dfC0, dfQ, dfAttn, dfMid, dfOut; // bfloat [16, ...]
     Buffer dfDyn, dfQRaw, dfKRaw, dfVRaw, dfUpd, dfGate, dfUp; // float [16, ...]
-    Buffer draftLogits, draftIds;
+    Buffer draftLogits, draftIds, draftAI8, draftAMeta;
     VerifyState vs;
 
     DFlash2(Metal &m, const char *safetensorsPath, const std::vector<std::unique_ptr<DecoderLayer>> &targetLayers)
@@ -76,6 +76,8 @@ struct DFlash2 {
         dfUp = gpu.floats(16u * 7680u);
         draftLogits = gpu.floats(8u * 248320u);
         draftIds = gpu.floats(8u);
+        draftAI8 = [m.device newBufferWithLength:16u * 2560u options:MTLResourceStorageModeShared];
+        draftAMeta = gpu.floats(16u * 40u * 2u);
 
         // Allocate persistent-state snapshot buffers for lossless M=8 rollback (~152 MB total).
         for (auto &l : targetLayers) {
@@ -304,15 +306,25 @@ struct DFlash2 {
             barrier(e);
 
             if (q8Head) {
-                uint32_t mnk[3] = {M, 248320u, 2560u};
+                uint32_t mkp[3] = {M, 2560u, Mpad};
+                unsigned ng = Mpad * 40u;
+                [e setComputePipelineState:gpu.pipelines.at("pf_act_i8_bf16")];
+                [e setBuffer:dfOut offset:0 atIndex:0];
+                [e setBuffer:draftAI8 offset:0 atIndex:1];
+                [e setBuffer:draftAMeta offset:0 atIndex:2];
+                [e setBytes:mkp length:12 atIndex:3];
+                [e dispatchThreadgroups:MTLSizeMake((ng+7u)/8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                barrier(e);
+                uint32_t mnkp[4] = {M, 248320u, 2560u, Mpad};
                 auto [hq, hsb] = targetWeights.q8Refs.at("lm_head.weight");
-                [e setComputePipelineState:gpu.pipelines.at("pf_q8_gemm_m_bf16in")];
-                [e setBuffer:hq.buf offset:hq.off atIndex:0];
-                [e setBuffer:hsb.buf offset:hsb.off atIndex:1];
-                [e setBuffer:dfOut offset:0 atIndex:2];
-                [e setBuffer:draftLogits offset:0 atIndex:3];
-                [e setBytes:mnk length:12 atIndex:4];
-                [e dispatchThreadgroups:MTLSizeMake((248320u+3u)/4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [e setComputePipelineState:gpu.pipelines.at("pf_w8a8_nax16")];
+                [e setBuffer:draftAI8 offset:0 atIndex:0];
+                [e setBuffer:hq.buf offset:hq.off atIndex:1];
+                [e setBuffer:draftAMeta offset:0 atIndex:2];
+                [e setBuffer:hsb.buf offset:hsb.off atIndex:3];
+                [e setBuffer:draftLogits offset:0 atIndex:4];
+                [e setBytes:mnkp length:16 atIndex:5];
+                [e dispatchThreadgroups:MTLSizeMake((248320u+63u)/64u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             } else {
                 uint32_t mnkp[4] = {M, 248320u, 2560u, Mpad};
                 Ref hw = targetWeights.refs.at("lm_head.weight");

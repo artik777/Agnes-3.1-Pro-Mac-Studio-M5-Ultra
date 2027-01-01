@@ -132,12 +132,13 @@ struct Decoder {
         unsigned emitted = 1;
         emit(anchor);
         if (anchor==248044 || anchor==248046 || emitted>=limit) return;
-        double draftUs=0, verifyUs=0;
+        double draftUs=0, verifyUs=0, emaAccept=3.5;
         unsigned steps=0, totalAccepted=0;
         auto t0=std::chrono::steady_clock::now();
         bool q8Head = (q8ModeVal == 1);
         while (emitted < limit) {
-            if (pos + 8u > 2051u || limit - emitted <= 1u) {
+            unsigned blk = (emaAccept < 2.6 && steps >= 2) ? 4u : 8u;
+            if (pos + blk > 2051u || limit - emitted <= 1u) {
                 step(anchor, HeadMode::Argmax);
                 anchor = argmaxToken();
                 emit(anchor);
@@ -150,12 +151,15 @@ struct Decoder {
             unsigned block[8] = {anchor, draft7[0], draft7[1], draft7[2], draft7[3], draft7[4], draft7[5], draft7[6]};
             unsigned savedPrev = ple->prev, savedPrev2 = ple->prev2;
             verifyUs += prefiller->verifyBlock(layers, ple.get(), table, drafter->vs, drafter->taps,
-                                               block, 8u, pos, targetNext);
+                                               block, blk, pos, targetNext);
             unsigned k = 0;
-            while (k < 7u && targetNext[k] == draft7[k]) ++k;
-            unsigned accepted = k + 1u; // 1..8 tokens!
+            while (k < blk - 1u && targetNext[k] == draft7[k]) ++k;
+            unsigned accepted = k + 1u;
+            // Scale EMA up to 8-token equivalent when running M=4 so we switch back to M=8 as soon as code/JSON starts.
+            double equiv = (blk == 4u && accepted == 4u) ? 5.0 : double(accepted);
+            emaAccept = 0.7 * emaAccept + 0.3 * equiv;
             drafter->updateContext(pos, accepted);
-            if (accepted < 8u) {
+            if (accepted < blk) {
                 prefiller->rollback(layers, drafter->vs, pos, accepted);
                 ple->prev = savedPrev; ple->prev2 = savedPrev2;
                 for (unsigned m = 0; m < accepted; ++m) {
@@ -304,6 +308,123 @@ int main(int argc,char **argv) {
                     double tps=(gen>1 && decSec>0) ? (gen-1)/decSec : 0.0;
                     std::cout<<"DONE "<<ttftMs<<" "<<tps<<" "<<gen<<std::endl;
                 }
+                return 0;
+            }
+            if (mode=="vprof") {
+                unsigned depth=argc>=4 ? parse(argv[3],56) : 24;
+                Decoder d(argv[1],depth,ctx,q8Dense);
+                std::vector<unsigned> seq(8);
+                for (unsigned i=0;i<8;++i) seq[i]=((i*131+17)%200000)+10;
+                // Warmup + measure M=8 runChunk total GPU time
+                d.prefiller->runChunk(d.layers,d.ple.get(),d.table,d.h,seq.data(),8,0);
+                double totUs=0;
+                for (int r=0;r<10;++r) {
+                    d.reset();
+                    totUs+=d.prefiller->runChunk(d.layers,d.ple.get(),d.table,d.h,seq.data(),8,0);
+                }
+                // Now measure ONLY MoE expert_up_grp + expert_down_grp across all `depth` layers!
+                auto timeExperts=[&](bool up, bool dn){
+                    double sum=0;
+                    for (int r=0;r<10;++r) {
+                        @autoreleasepool {
+                            auto cb=[d.gpu.queue commandBuffer];
+                            auto e=[cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                            unsigned M=8;
+                            for (auto &l : d.layers) {
+                                std::string ep=l->prefix+"mlp.experts.";
+                                Ref wUp=d.weights.refs.at(ep+"gate_up_proj");
+                                Ref sbUp=d.weights.refs.at(ep+"gate_up_proj.__sb");
+                                Ref wDn=d.weights.refs.at(ep+"down_proj");
+                                Ref sbDn=d.weights.refs.at(ep+"down_proj.__sb");
+                                if (up) {
+                                    d.prefiller->dispatch1D(e,"pf_expert_up_grp8bfloat",(80u*640u)/4u,128,
+                                        {wUp,sbUp,d.prefiller->uniqIds,d.prefiller->uniqMask,d.prefiller->uniqSlots,d.prefiller->x,d.prefiller->mid});
+                                    d.prefiller->barrier(e);
+                                }
+                                if (dn) {
+                                    d.prefiller->dispatch1D(e,"pf_expert_down_par8bfloat",(80u*2560u)/4u,128,
+                                        {wDn,sbDn,d.prefiller->uniqIds,d.prefiller->uniqMask,d.prefiller->uniqSlots,d.prefiller->uniqProbs,d.prefiller->mid,d.prefiller->downPart});
+                                    d.prefiller->barrier(e);
+                                    d.prefiller->dispatch1D(e,"pf_expert_down_reduce",(M*2560u+255u)/256u,256,
+                                        {d.prefiller->downPart,d.prefiller->uniqMask,d.prefiller->numUniq,d.prefiller->sharedGate,d.prefiller->moe,d.prefiller->h,d.prefiller->inj},&M,4);
+                                    d.prefiller->barrier(e);
+                                }
+                            }
+                            [e endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                            sum+=(cb.GPUEndTime-cb.GPUStartTime)*1e6;
+                        }
+                    }
+                    return sum/10.0;
+                };
+                double upUs=timeExperts(true,false), dnUs=timeExperts(false,true);
+                unsigned nu = static_cast<uint32_t*>(d.prefiller->numUniq.contents)[0];
+                std::cout<<"vprof M=8 layers="<<depth<<" (last layer numUniq="<<nu<<"):\n"
+                         <<"  TOTAL M=8 GPU    = "<<totUs/10.0<<" us  (56L extrap: "<<(totUs/10.0)*56/depth/1e3<<" ms)\n"
+                         <<"  expert_up_grp    = "<<upUs<<" us  (56L extrap: "<<upUs*56/depth/1e3<<" ms)\n"
+                         <<"  expert_down_grp  = "<<dnUs<<" us  (56L extrap: "<<dnUs*56/depth/1e3<<" ms)\n"
+                         <<"  dense+attn+other = "<<(totUs/10.0 - upUs - dnUs)<<" us  (56L extrap: "<<(totUs/10.0 - upUs - dnUs)*56/depth/1e3<<" ms)\n";
+                auto timeParts=[&](){
+                    double hy=0, ap=0, dc=0, md=0;
+                    for (int r=0;r<5;++r) {
+                        unsigned M=8, Mpad=16;
+                        auto run=[&](auto fn){
+                            @autoreleasepool {
+                                auto cb=[d.gpu.queue commandBuffer];
+                                auto e=[cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                                fn(e);
+                                [e endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                                return (cb.GPUEndTime-cb.GPUStartTime)*1e6;
+                            }
+                        };
+                        hy+=run([&](Encoder e){ for(auto &l:d.layers){ d.prefiller->hyper(e,*l,"attn_hyper_connection.",M,Mpad); d.prefiller->hyper(e,*l,"mlp_hyper_connection.",M,Mpad); }});
+                        ap+=run([&](Encoder e){ for(auto &l:d.layers){
+                            bool q8=l->q8Mode>0;
+                            d.prefiller->prepAct(e,d.prefiller->x,M,2560,Mpad,q8,true);
+                            if (l->global) {
+                                d.prefiller->gemm(e,l->prefix+"self_attn.q_proj.weight",M,12288,2560,Mpad,d.prefiller->x,d.prefiller->qg,q8);
+                                d.prefiller->gemm(e,l->prefix+"self_attn.k_proj.weight",M,512,2560,Mpad,d.prefiller->x,d.prefiller->k,l->q8Mode==1);
+                                d.prefiller->gemm(e,l->prefix+"self_attn.v_proj.weight",M,512,2560,Mpad,d.prefiller->x,d.prefiller->v,l->q8Mode==1);
+                                d.prefiller->barrier(e);
+                                d.prefiller->prepAct(e,d.prefiller->recurrent,M,6144,Mpad,q8,!q8);
+                                d.prefiller->gemm(e,l->prefix+"self_attn.o_proj.weight",M,2560,6144,Mpad,d.prefiller->recurrent,d.prefiller->attn,q8,true);
+                            } else {
+                                auto p=l->prefix+"linear_attn.";
+                                d.prefiller->gemm(e,p+"in_proj_qkv.weight",M,10240,2560,Mpad,d.prefiller->x,d.prefiller->qkv,q8);
+                                d.prefiller->gemm(e,p+"in_proj_z.weight",M,6144,2560,Mpad,d.prefiller->x,d.prefiller->z,q8);
+                                d.prefiller->gemm(e,p+"in_proj_a.weight",M,48,2560,Mpad,d.prefiller->x,d.prefiller->a,false);
+                                d.prefiller->gemm(e,p+"in_proj_b.weight",M,48,2560,Mpad,d.prefiller->x,d.prefiller->b,false);
+                                d.prefiller->barrier(e);
+                                d.prefiller->prepAct(e,d.prefiller->recurrent,M,6144,Mpad,q8,!q8);
+                                d.prefiller->gemm(e,p+"out_proj.weight",M,2560,6144,Mpad,d.prefiller->recurrent,d.prefiller->attn,q8,true);
+                            }
+                            d.prefiller->barrier(e);
+                        }});
+                        dc+=run([&](Encoder e){ for(auto &l:d.layers){
+                            if (!l->global) {
+                                auto p=l->prefix+"linear_attn.";
+                                d.prefiller->dispatch1D(e,"pf_conv",(10240u+255u)/256u,256,{d.prefiller->qkv,d.prefiller->qkv,l->history,d.weights.refs.at(p+"conv1d.weight")},&M,4);
+                                d.prefiller->barrier(e);
+                                d.prefiller->dispatch1D(e,"pf_delta",6144u/8u,256,{d.prefiller->qkv,d.prefiller->a,d.prefiller->b,d.weights.refs.at(p+"A_log"),d.weights.refs.at(p+"dt_bias"),l->state,d.prefiller->recurrent},&M,4);
+                                d.prefiller->barrier(e);
+                            }
+                        }});
+                        md+=run([&](Encoder e){ for(auto &l:d.layers){
+                            bool q8=l->q8Mode>0;
+                            d.prefiller->prepAct(e,d.prefiller->x,M,2560,Mpad,q8,true);
+                            d.prefiller->gemm(e,l->prefix+"mlp.gate.weight",M,512,2560,Mpad,d.prefiller->x,d.prefiller->logits,false);
+                            d.prefiller->gemm(e,l->prefix+"mlp.shared_expert_gate.weight",M,1,2560,Mpad,d.prefiller->x,d.prefiller->sharedGate,false);
+                            d.prefiller->gemm(e,l->prefix+"mlp.shared_expert.gate_proj.weight",M,640,2560,Mpad,d.prefiller->x,d.prefiller->gate,q8);
+                            d.prefiller->gemm(e,l->prefix+"mlp.shared_expert.up_proj.weight",M,640,2560,Mpad,d.prefiller->x,d.prefiller->up,q8);
+                            d.prefiller->barrier(e);
+                            d.prefiller->prepAct(e,d.prefiller->gate,M,640,Mpad,q8,!q8);
+                            d.prefiller->gemm(e,l->prefix+"mlp.shared_expert.down_proj.weight",M,2560,640,Mpad,d.prefiller->gate,d.prefiller->moe,q8,true);
+                            d.prefiller->barrier(e);
+                        }});
+                    }
+                    double s=56.0/depth/5.0/1e3;
+                    std::cout<<"  [56L extrap] hyper="<<hy*s<<"ms  attn_proj="<<ap*s<<"ms  delta+conv="<<dc*s<<"ms  moe_dense="<<md*s<<"ms\n";
+                };
+                timeParts();
                 return 0;
             }
             if (mode=="profile") {

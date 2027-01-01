@@ -28,6 +28,158 @@ void pf_f32_to_bf16(device const float *src, device bfloat *dst, constant uint3 
     dst[i] = m < mkp.x ? bfloat(src[i]) : bfloat(0.f);
 }
 
+// Dynamic per-group-64 symmetric INT8 activation quantizer (FP32 or BF16 -> int8_t + group-major float2 {sx, sx*sum(q)}).
+[[kernel, max_total_threads_per_threadgroup(256)]]
+void pf_act_i8_f32(device const float2 *src, device char2 *dst_q, device float2 *dst_meta,
+                   constant uint3 &mkp, ROW) {
+    // mkp = {M, K, M_pad}
+    uint M = mkp.x, K = mkp.y, Mpad = mkp.z, G = K >> 6;
+    if (row >= Mpad * G) return;
+    uint m = row / G, g = row % G;
+    ulong idx2 = ulong(m) * (K >> 1) + ulong(g) * 32u + lane;
+    if (m < M) {
+        float2 x = src[idx2];
+        float am = simd_max(max(abs(x.x), abs(x.y)));
+        float s = am > 0.f ? am * (1.f / 127.f) : 1.f;
+        float inv = am > 0.f ? 127.f / am : 0.f;
+        float2 q = clamp(rint(x * inv), -127.f, 127.f);
+        dst_q[idx2] = char2(q);
+        float sum = simd_sum(q.x + q.y);
+        if (!lane) dst_meta[ulong(g) * Mpad + m] = float2(s, s * sum);
+    } else {
+        dst_q[idx2] = char2(0);
+        if (!lane) dst_meta[ulong(g) * Mpad + m] = float2(0.f, 0.f);
+    }
+}
+
+[[kernel, max_total_threads_per_threadgroup(256)]]
+void pf_act_i8_bf16(device const bfloat2 *src, device char2 *dst_q, device float2 *dst_meta,
+                    constant uint3 &mkp, ROW) {
+    uint M = mkp.x, K = mkp.y, Mpad = mkp.z, G = K >> 6;
+    if (row >= Mpad * G) return;
+    uint m = row / G, g = row % G;
+    ulong idx2 = ulong(m) * (K >> 1) + ulong(g) * 32u + lane;
+    if (m < M) {
+        float2 x = float2(src[idx2]);
+        float am = simd_max(max(abs(x.x), abs(x.y)));
+        float s = am > 0.f ? am * (1.f / 127.f) : 1.f;
+        float inv = am > 0.f ? 127.f / am : 0.f;
+        float2 q = clamp(rint(x * inv), -127.f, 127.f);
+        dst_q[idx2] = char2(q);
+        float sum = simd_sum(q.x + q.y);
+        if (!lane) dst_meta[ulong(g) * Mpad + m] = float2(s, s * sum);
+    } else {
+        dst_q[idx2] = char2(0);
+        if (!lane) dst_meta[ulong(g) * Mpad + m] = float2(0.f, 0.f);
+    }
+}
+
+// Native Hardware Metal 4 NAX W8A8 G64 GEMM (16x64x64, SG=4, 0B SRAM, 0 barriers, ~793 GB/s!).
+[[kernel, max_total_threads_per_threadgroup(128)]]
+void pf_w8a8_nax16(device int8_t *A, device int8_t *W,
+                   device const float2 *Am, device const half2 *Wm,
+                   device float *C, constant uint4 &mnkp,
+                   uint2 tg [[threadgroup_position_in_grid]]) {
+    // mnkp = {M, N, K, M_pad}
+    int m0 = int(tg.y) * 16, n0 = int(tg.x) * 64;
+    if (m0 >= int(mnkp.x) || n0 >= int(mnkp.y)) return;
+    int K = int(mnkp.z), G = K >> 6, Mpad = int(mnkp.w);
+    using D = dextents<int32_t, 2>;
+    tensor<device int8_t, D, tensor_inline> tA(A, D(K, Mpad)), tW(W, D(K, int(mnkp.y)));
+    constexpr auto desc = matmul2d_descriptor(16, 64, 64, false, true, false, matmul2d_descriptor::mode::multiply);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    auto sA0 = tA.slice<64, 16>(0, m0);
+    auto sW0 = tW.slice<64, 64>(0, n0);
+    auto part = op.get_destination_cooperative_tensor<decltype(sA0), decltype(sW0), int32_t>();
+    auto acc  = op.get_destination_cooperative_tensor<decltype(sA0), decltype(sW0), float>();
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < acc.get_capacity(); ++i) if (acc.is_valid_element(i)) acc[i] = 0.f;
+    bool fullN = (n0 + 64 <= int(mnkp.y));
+    for (int g = 0; g < G; ++g) {
+        auto sA = tA.slice<64, 16>(g * 64, m0);
+        if (fullN) {
+            auto sW = tW.slice<64, 64>(g * 64, n0);
+            op.run(sA, sW, part);
+        } else {
+            auto sW = tW.slice(g * 64, n0);
+            op.run(sA, sW, part);
+        }
+        device const float2 *ar = Am + g * Mpad + m0;
+        device const half2 *wr = Wm + ulong(g) * mnkp.y + n0;
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < acc.get_capacity(); ++i) if (acc.is_valid_element(i)) {
+            auto idx = acc.get_multidimensional_index(i);
+            uint cn = uint(n0) + idx[0];
+            if (cn < mnkp.y) {
+                float2 u = ar[idx[1]], v = float2(wr[idx[0]]);
+                acc[i] += fma(float(part[i]), u.x * v.x, u.y * v.y);
+            }
+        }
+    }
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < acc.get_capacity(); ++i) if (acc.is_valid_element(i)) {
+        auto idx = acc.get_multidimensional_index(i);
+        uint cm = uint(m0) + idx[1], cn = uint(n0) + idx[0];
+        if (cm < mnkp.x && cn < mnkp.y) C[ulong(cm) * mnkp.y + cn] = acc[i];
+    }
+}
+
+// Split-K Hardware Metal 4 NAX W8A8 G64 (fills all 80 M5 Ultra cores on low-N matrices like hc_down/out_proj!).
+[[kernel, max_total_threads_per_threadgroup(128)]]
+void pf_w8a8_nax16_sk(device int8_t *A, device int8_t *W,
+                      device const float2 *Am, device const half2 *Wm,
+                      device float *partial, constant uint4 &mnkp, constant uint &sk,
+                      uint3 tg [[threadgroup_position_in_grid]]) {
+    int m0 = int(tg.y) * 16, n0 = int(tg.x) * 64, sp = int(tg.z);
+    if (m0 >= int(mnkp.x) || n0 >= int(mnkp.y)) return;
+    int K = int(mnkp.z), G = K >> 6, Mpad = int(mnkp.w);
+    int g0 = (sp * G) / int(sk), g1 = ((sp + 1) * G) / int(sk);
+    using D = dextents<int32_t, 2>;
+    tensor<device int8_t, D, tensor_inline> tA(A, D(K, Mpad)), tW(W, D(K, int(mnkp.y)));
+    constexpr auto desc = matmul2d_descriptor(16, 64, 64, false, true, false, matmul2d_descriptor::mode::multiply);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    auto sA0 = tA.slice<64, 16>(0, m0);
+    auto sW0 = tW.slice<64, 64>(0, n0);
+    auto part = op.get_destination_cooperative_tensor<decltype(sA0), decltype(sW0), int32_t>();
+    auto acc  = op.get_destination_cooperative_tensor<decltype(sA0), decltype(sW0), float>();
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < acc.get_capacity(); ++i) if (acc.is_valid_element(i)) acc[i] = 0.f;
+    bool fullN = (n0 + 64 <= int(mnkp.y));
+    for (int g = g0; g < g1; ++g) {
+        auto sA = tA.slice<64, 16>(g * 64, m0);
+        if (fullN) { auto sW = tW.slice<64, 64>(g * 64, n0); op.run(sA, sW, part); }
+        else       { auto sW = tW.slice(g * 64, n0);         op.run(sA, sW, part); }
+        device const float2 *ar = Am + g * Mpad + m0;
+        device const half2 *wr = Wm + ulong(g) * mnkp.y + n0;
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < acc.get_capacity(); ++i) if (acc.is_valid_element(i)) {
+            auto idx = acc.get_multidimensional_index(i);
+            uint cn = uint(n0) + idx[0];
+            if (cn < mnkp.y) {
+                float2 u = ar[idx[1]], v = float2(wr[idx[0]]);
+                acc[i] += fma(float(part[i]), u.x * v.x, u.y * v.y);
+            }
+        }
+    }
+    device float *dst = partial + ulong(sp) * mnkp.x * mnkp.y;
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < acc.get_capacity(); ++i) if (acc.is_valid_element(i)) {
+        auto idx = acc.get_multidimensional_index(i);
+        uint cm = uint(m0) + idx[1], cn = uint(n0) + idx[0];
+        if (cm < mnkp.x && cn < mnkp.y) dst[ulong(cm) * mnkp.y + cn] = acc[i];
+    }
+}
+
+[[kernel, max_total_threads_per_threadgroup(256)]]
+void pf_sk_reduce(device const float *partial, device float *out,
+                  constant uint2 &ns, IDX) {
+    // ns = {total_elems (M*N), sk}
+    if (i >= ns.x) return;
+    float s = 0.f;
+    for (uint sp = 0u; sp < ns.y; ++sp) s += partial[ulong(sp) * ns.x + i];
+    out[i] = s;
+}
+
 // Native Metal 4 NAX BF16xBF16 -> FP32 GEMM (C[M,N] = A_bf16[M_pad,K] @ W_bf16[N,K]^T).
 template <int BM>
 [[kernel, max_total_threads_per_threadgroup(128)]]
@@ -143,6 +295,34 @@ void pf_q8_gemm_m(device const uchar *Wq, device const half2 *Wsb, device const 
     for (uint m = 0u; m < M; ++m) {
         float s = simd_sum(acc[m]);
         if (!lane) C[ulong(m) * mnk.y + row] = s;
+    }
+}
+
+// Split-K 256-thread/TG BF16 GEMM for low-N matrices (block_inject [4,10240], shared_gate [1,2560], in_proj_a/b [48,2560]).
+// Launches M*N TGs x 256 threads (1 TG per (m, r) element) -> eliminates 1-TG single-core stalls!
+[[kernel, max_total_threads_per_threadgroup(256)]]
+void pf_bf16_small_sk(device const bfloat *W, device const float *X, device float *C,
+                      constant uint3 &mnk,
+                      uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                      uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float sg_sum[8];
+    uint N = mnk.y, K = mnk.z, K8 = K >> 3;
+    uint m = tg / N, r = tg % N;
+    if (m >= mnk.x) return;
+    device const uint4 *w8 = (device const uint4 *)(W + ulong(r) * K);
+    device const float4 *x4 = (device const float4 *)(X + ulong(m) * K);
+    float4 acc = 0.f;
+    for (uint j = tid; j < K8; j += 256u) {
+        uint4 u = w8[j];
+        acc = fma(float4(as_type<bfloat4>(u.xy)), x4[j*2u],
+                  fma(float4(as_type<bfloat4>(u.zw)), x4[j*2u+1u], acc));
+    }
+    float s = simd_sum((acc.x + acc.z) + (acc.y + acc.w));
+    if (!lane) sg_sum[sg] = s;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!sg) {
+        float total = simd_sum(lane < 8u ? sg_sum[lane] : 0.f);
+        if (!lane) C[ulong(m) * N + r] = total;
     }
 }
 
@@ -374,6 +554,101 @@ void pf_expert_down_grp(device const uchar *w, device const Scale2 *sb,
         }
     }
 }
+
+// Parallel deduplicated expert_down for M <= 8: 1 SIMD group per (unique expert u, row r) -> ~950 GB/s!
+template <uint Bits, typename Scale2>
+[[kernel, max_total_threads_per_threadgroup(128)]]
+void pf_expert_down_par(device const uchar *w, device const Scale2 *sb,
+                        device const uint *uniqIds, device const uint *uniqMask,
+                        device const uint *uniqSlots, device const float *uniqProbs,
+                        device const float *mid, device float *downPart, ROW) {
+    uint u = row / 2560u, r = row % 2560u;
+    if (u >= 80u) return;
+    uint id = uniqIds[u];
+    if (id >= 512u) return;
+    uint mask = uniqMask[u];
+    float acc[8] = {0.f,0.f,0.f,0.f,0.f,0.f,0.f,0.f};
+    if constexpr (Bits == 8) {
+        ulong erow = ulong(id) * 2560u + r;
+        device const uint4 *w16 = (device const uint4 *)(w + erow * 640u);
+        device const Scale2 *sbp = sb + erow * 10u;
+        uint c0 = lane, g0 = c0 >> 2, xb0 = c0 << 2;
+        uint4 wv0 = w16[c0]; float2 sc0 = float2(sbp[g0]);
+        uint mm = mask;
+        while (mm) {
+            uint m = ctz(mm); mm &= mm - 1u;
+            uint slot = uniqSlots[u * 8u + m];
+            device const float4 *xm = (device const float4 *)(mid + ulong(m) * 6400u + slot * 640u);
+            float4 xf0 = xm[xb0], xf1 = xm[xb0+1u], xf2 = xm[xb0+2u], xf3 = xm[xb0+3u];
+            float4 xs4 = (xf0 + xf1) + (xf2 + xf3);
+            acc[m] = fma(q8_dot4(wv0.x,xf0)+q8_dot4(wv0.y,xf1)+q8_dot4(wv0.z,xf2)+q8_dot4(wv0.w,xf3),
+                         sc0.x, ((xs4.x+xs4.z)+(xs4.y+xs4.w)) * sc0.y);
+        }
+        if (lane < 8u) {
+            uint c1 = 32u + lane, g1 = c1 >> 2, xb1 = c1 << 2;
+            uint4 wv1 = w16[c1]; float2 sc1 = float2(sbp[g1]);
+            mm = mask;
+            while (mm) {
+                uint m = ctz(mm); mm &= mm - 1u;
+                uint slot = uniqSlots[u * 8u + m];
+                device const float4 *xm = (device const float4 *)(mid + ulong(m) * 6400u + slot * 640u);
+                float4 xf0 = xm[xb1], xf1 = xm[xb1+1u], xf2 = xm[xb1+2u], xf3 = xm[xb1+3u];
+                float4 xs4 = (xf0 + xf1) + (xf2 + xf3);
+                acc[m] = fma(q8_dot4(wv1.x,xf0)+q8_dot4(wv1.y,xf1)+q8_dot4(wv1.z,xf2)+q8_dot4(wv1.w,xf3),
+                             sc1.x, fma((xs4.x+xs4.z)+(xs4.y+xs4.w), sc1.y, acc[m]));
+            }
+        }
+    } else {
+        ulong base = (ulong(id) * 2560u + r) * 640u;
+        for (uint col = 4u * lane; col < 640u; col += 128u) {
+            ulong off = ((base + col) >> 2) * 3u;
+            uint v = uint(w[off]) | (uint(w[off+1u]) << 8) | (uint(w[off+2u]) << 16);
+            float2 sc = float2(sb[(base + col) >> 6]);
+            float4 wv = float4(uint4(v, v>>6, v>>12, v>>18) & 63u) * sc.x + sc.y;
+            uint mm = mask;
+            while (mm) {
+                uint m = ctz(mm); mm &= mm - 1u;
+                uint slot = uniqSlots[u * 8u + m];
+                device const float4 *xm = (device const float4 *)(mid + ulong(m) * 6400u + slot * 640u);
+                acc[m] += dot(wv, xm[col >> 2]);
+            }
+        }
+    }
+    uint mm = mask;
+    while (mm) {
+        uint m = ctz(mm); mm &= mm - 1u;
+        float s = simd_sum(acc[m]);
+        if (!lane) downPart[(ulong(u) * 8u + m) * 2560u + r] = uniqProbs[u * 8u + m] * s;
+    }
+}
+
+// Fast SLC reduction of downPart + shared expert + 4-stream inject (M*2560 threads).
+[[kernel, max_total_threads_per_threadgroup(256)]]
+void pf_expert_down_reduce(device const float *downPart, device const uint *uniqMask,
+                           device const uint *numUniq, device const float *sharedGate,
+                           device const float *moe, device float *h, device const float *inj,
+                           constant uint &M, IDX) {
+    if (i >= M * 2560u) return;
+    uint m = i / 2560u, r = i % 2560u;
+    uint nu = numUniq[0], bit = 1u << m;
+    float sum = moe[i] * logistic(sharedGate[m]);
+    for (uint u = 0u; u < nu; ++u) {
+        if (uniqMask[u] & bit) sum += downPart[(ulong(u) * 8u + m) * 2560u + r];
+    }
+    device float *hm = h + ulong(m) * 10240u;
+    device const float *im = inj + m * 4u;
+    hm[r]         += sum * (2.f * logistic(im[0] * 0.25f));
+    hm[2560u + r] += sum * (2.f * logistic(im[1] * 0.25f));
+    hm[5120u + r] += sum * (2.f * logistic(im[2] * 0.25f));
+    hm[7680u + r] += sum * (2.f * logistic(im[3] * 0.25f));
+}
+
+#define PF_DNP(B, T, N) template [[host_name("pf_expert_down_par" #B N)]] kernel void pf_expert_down_par<B,T>( \
+    device const uchar *, device const T *, device const uint *, device const uint *, device const uint *, \
+    device const float *, device const float *, device float *, uint, uint);
+PF_DNP(6, bfloat2, "bfloat")
+PF_DNP(8, bfloat2, "bfloat")
+PF_DNP(8, half2, "half")
 
 #define PF_UPG(B, T, N) template [[host_name("pf_expert_up_grp" #B N)]] kernel void pf_expert_up_grp<B,T>( \
     device const uchar *, device const T *, device const uint *, device const uint *, device const uint *, \
