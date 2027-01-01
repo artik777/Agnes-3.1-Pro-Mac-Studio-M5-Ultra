@@ -325,8 +325,63 @@ struct Weights {
         q8Refs.emplace(name, pair);
         return pair;
     }
+    // On-load GPU BF16 -> RHT-64 Per-Channel signed int8_t + float scale[N] (224 TOPS NAX & 1,170 GB/s decode!).
+    std::pair<Ref, Ref> getPC(const std::string &name, unsigned rows, unsigned width) {
+        if (auto it = q8Refs.find(name); it != q8Refs.end()) return it->second;
+        auto s = locate(name, @[@(rows), @(width)], @"BF16");
+        require(width % 64u == 0, "RHT-64 width must be multiple of 64: " + name);
+        if (!stageBuf || stageBuf.length < s.length) {
+            stageBuf = [gpu.device newBufferWithLength:s.length options:MTLResourceStorageModeShared];
+            require(stageBuf != nil, "Cannot allocate PC staging buffer");
+        }
+        readSpan(s, static_cast<uint8_t *>(stageBuf.contents));
+        size_t elems = size_t(rows) * width;
+        Ref q = allocSlab(elems);
+        Ref sc = allocSlab(size_t(rows) * 4u);
+        @autoreleasepool {
+            auto cb = [gpu.queue commandBuffer];
+            auto e = [cb computeCommandEncoder];
+            [e setComputePipelineState:gpu.pipelines.at("quantize_bf16_rht64_pc")];
+            [e setBuffer:stageBuf offset:0 atIndex:0];
+            [e setBuffer:q.buf offset:q.off atIndex:1];
+            [e setBuffer:sc.buf offset:sc.off atIndex:2];
+            uint32_t rw[2] = {rows, width};
+            [e setBytes:rw length:8 atIndex:3];
+            [e dispatchThreadgroups:MTLSizeMake(rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [e endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            require(!cb.error, "GPU RHT-64 PC quantization failed: " + name);
+        }
+        auto pair = std::make_pair(q, sc);
+        q8Refs.emplace(name, pair);
+        return pair;
+    }
+    // Load Q8 expert tensor into slab and flip uint8 -> signed int8 in-place for Metal 4 NAX!
+    Ref getExpertW(const std::string &name, NSArray *shape, unsigned bits) {
+        if (auto it = refs.find(name); it != refs.end()) return it->second;
+        auto s = locate(name, shape, @"U32");
+        Ref r = allocSlab(s.length);
+        readSpan(s, static_cast<uint8_t *>(r.buf.contents) + r.off);
+        if (bits == 8u) {
+            @autoreleasepool {
+                auto cb = [gpu.queue commandBuffer];
+                auto e = [cb computeCommandEncoder];
+                [e setComputePipelineState:gpu.pipelines.at("flip_u8_to_s8")];
+                [e setBuffer:r.buf offset:r.off atIndex:0];
+                uint32_t nu = uint32_t(s.length / 4u);
+                [e setBytes:&nu length:4 atIndex:1];
+                [e dispatchThreadgroups:MTLSizeMake((nu + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [e endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                require(!cb.error, "GPU flip_u8_to_s8 failed: " + name);
+            }
+        }
+        refs.emplace(name, r);
+        return r;
+    }
     // Interleave expert .scales and .biases into one coalesced 32-bit-per-group buffer on load.
-    Ref getInterleavedSB(const std::string &prefix, NSArray *shape, NSString *dtype) {
+    // For Q8 (centerMode 1=BF16, 2=F16), centers bias += 128*scale to match signed int8 weights!
+    Ref getInterleavedSB(const std::string &prefix, NSArray *shape, NSString *dtype, unsigned centerMode=0) {
         std::string key = prefix + ".__sb";
         if (auto it = refs.find(key); it != refs.end()) return it->second;
         auto ss = locate(prefix + ".scales", shape, dtype);
@@ -348,9 +403,9 @@ struct Weights {
             [e setBuffer:stageBuf offset:0 atIndex:0];
             [e setBuffer:stageBuf offset:ss.length atIndex:1];
             [e setBuffer:out.buf offset:out.off atIndex:2];
-            uint32_t n = uint32_t(ss.length / 2u);
-            [e setBytes:&n length:4 atIndex:3];
-            [e dispatchThreadgroups:MTLSizeMake((n + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            uint32_t nm[2] = {uint32_t(ss.length / 2u), centerMode};
+            [e setBytes:nm length:8 atIndex:3];
+            [e dispatchThreadgroups:MTLSizeMake((nm[0] + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             [e endEncoding];
             [cb commit];
             [cb waitUntilCompleted];

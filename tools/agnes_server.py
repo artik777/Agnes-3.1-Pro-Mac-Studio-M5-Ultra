@@ -187,7 +187,7 @@ def main():
     cli.add_argument('--tokenizer', type=Path, default=ROOT / 'build/tokenizer.json')
     cli.add_argument('--model-name', default='Agnes-3.1-Pro-DERISKED-E8-N8')
     cli.add_argument('--ctx', type=int, default=4096)
-    cli.add_argument('--q8-dense', type=int, default=1, choices=(0, 1, 2))
+    cli.add_argument('--q8-dense', type=int, default=3, choices=(0, 1, 2, 3))
     cli.add_argument('--drafter', type=Path, default=None, help='optional DFlash-2 safetensors drafter')
     args = cli.parse_args()
     t0 = time.monotonic()

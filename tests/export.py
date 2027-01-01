@@ -21,7 +21,7 @@ def run(base, mode, sequences, width, q8_dense=0):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('base',type=Path)
-    parser.add_argument('--q8-dense',type=int,nargs='?',const=1,default=0,choices=(0,1,2))
+    parser.add_argument('--q8-dense',type=int,nargs='?',const=1,default=0,choices=(0,1,2,3))
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument('--check-reset',type=int,metavar='DEPTH')
     group.add_argument('--output',type=Path,metavar='CANDIDATE.npz')

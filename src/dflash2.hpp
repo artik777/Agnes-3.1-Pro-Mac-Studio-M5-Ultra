@@ -55,11 +55,11 @@ struct DFlash2 {
             kCache[i] = allocBf16(Ring * 1024u);
             vCache[i] = allocBf16(Ring * 1024u);
         }
-        taps = allocBf16(64u * 12800u);
-        ctxRaw = gpu.floats(64u * 2560u);
-        ctxNorm = allocBf16(64u * 2560u);
-        kTmp = gpu.floats(64u * 1024u);
-        vTmp = gpu.floats(64u * 1024u);
+        taps = allocBf16(2048u * 12800u);
+        ctxRaw = gpu.floats(2048u * 2560u);
+        ctxNorm = allocBf16(2048u * 2560u);
+        kTmp = gpu.floats(2048u * 1024u);
+        vTmp = gpu.floats(2048u * 1024u);
         dfX = allocBf16(16u * 2560u);
         dfH = allocBf16(16u * 2560u);
         dfC0 = allocBf16(16u * 2560u);
@@ -131,10 +131,10 @@ struct DFlash2 {
         [e dispatchThreadgroups:MTLSizeMake((rem + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
 
-    // Project `rows` (1..64) captured target taps at `pos0` into all 5 drafter KV ring caches.
+    // Project `rows` (1..2048) captured target taps at `pos0` into all 5 drafter KV ring caches.
     void updateContext(unsigned pos0, unsigned rows) {
-        require(rows >= 1u && rows <= 64u, "DFlash2 context chunk > 64");
-        unsigned Mpad = rows > 16u ? 64u : 16u;
+        require(rows >= 1u && rows <= 2048u, "DFlash2 context chunk > 2048");
+        unsigned Mpad = (rows > 16u) ? ((rows + 63u) & ~63u) : 16u;
         @autoreleasepool {
             auto cb = [gpu.queue commandBuffer];
             auto e = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
@@ -175,7 +175,7 @@ struct DFlash2 {
     }
 
     // Draft 7 candidate tokens from `anchorTok` at position `pos0` using shared target embed & lm_head.
-    double draft(Ref targetEmbed, Weights &targetWeights, bool q8Head,
+    double draft(Ref targetEmbed, Weights &targetWeights, int headMode,
                  unsigned anchorTok, unsigned pos0, uint32_t outDraft[7]) {
         constexpr unsigned M = 8u, Mpad = 16u;
         @autoreleasepool {
@@ -305,7 +305,26 @@ struct DFlash2 {
             padBf16(e, dfOut, M, 2560u, Mpad);
             barrier(e);
 
-            if (q8Head) {
+            if (headMode == 3) {
+                uint32_t mkp[3] = {M, 2560u, Mpad};
+                [e setComputePipelineState:gpu.pipelines.at("pf_rht64_act_bf16")];
+                [e setBuffer:dfOut offset:0 atIndex:0];
+                [e setBuffer:draftAI8 offset:0 atIndex:1];
+                [e setBuffer:draftAMeta offset:0 atIndex:2];
+                [e setBytes:mkp length:12 atIndex:3];
+                [e dispatchThreadgroups:MTLSizeMake(Mpad, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                barrier(e);
+                uint32_t mnkp[4] = {M, 248320u, 2560u, Mpad};
+                auto [hq, hsc] = targetWeights.q8Refs.at("lm_head.weight");
+                [e setComputePipelineState:gpu.pipelines.at("pf_pc_nax16x64")];
+                [e setBuffer:draftAI8 offset:0 atIndex:0];
+                [e setBuffer:hq.buf offset:hq.off atIndex:1];
+                [e setBuffer:draftAMeta offset:0 atIndex:2];
+                [e setBuffer:hsc.buf offset:hsc.off atIndex:3];
+                [e setBuffer:draftLogits offset:0 atIndex:4];
+                [e setBytes:mnkp length:16 atIndex:5];
+                [e dispatchThreadgroups:MTLSizeMake((248320u+63u)/64u, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            } else if (headMode == 1) {
                 uint32_t mkp[3] = {M, 2560u, Mpad};
                 unsigned ng = Mpad * 40u;
                 [e setComputePipelineState:gpu.pipelines.at("pf_act_i8_bf16")];

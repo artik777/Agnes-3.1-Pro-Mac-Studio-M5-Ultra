@@ -103,8 +103,10 @@ struct Decoder {
         }
     }
     enum class HeadMode { None, Logits, Argmax };
+    double lastPfGpuUs = 0, lastPfNgramUs = 0;
     void prompt(const std::vector<unsigned> &ids,HeadMode head) {
         require(!ids.empty() && pos+ids.size()<=maxCtx,"Prompt exceeds configured context");
+        lastPfGpuUs = 0; lastPfNgramUs = 0;
         size_t j=0;
         while (j<ids.size()) {
             size_t rem=ids.size()-j;
@@ -114,13 +116,16 @@ struct Decoder {
                 size_t hs=0, he=0;
                 if (last && head==HeadMode::Logits) { hs=bodySize; he=logitsEnd; }
                 else if (last && head==HeadMode::Argmax) { hs=logitsEnd; he=argmaxEnd; }
-                prefiller->runChunk(layers,ple.get(),table,h,ids.data()+j,chunk,pos,hs,he,
-                                    drafter ? drafter->taps : nil);
+                double ngUs = 0;
+                lastPfGpuUs += prefiller->runChunk(layers,ple.get(),table,h,ids.data()+j,chunk,pos,hs,he,
+                                                   drafter ? drafter->taps : nil, &ngUs);
+                lastPfNgramUs += ngUs;
                 if (drafter) drafter->updateContext(pos, chunk);
                 pos+=chunk;
                 j+=chunk;
             } else {
-                step(ids[j],j+1==ids.size() ? head : HeadMode::None);
+                lastPfGpuUs += step(ids[j],j+1==ids.size() ? head : HeadMode::None);
+                lastPfNgramUs += lastNgramUs;
                 ++j;
             }
         }
@@ -135,7 +140,7 @@ struct Decoder {
         double draftUs=0, verifyUs=0, emaAccept=3.5;
         unsigned steps=0, totalAccepted=0;
         auto t0=std::chrono::steady_clock::now();
-        bool q8Head = (q8ModeVal == 1);
+        int headMode = (q8ModeVal == 1 || q8ModeVal == 3) ? q8ModeVal : 0;
         while (emitted < limit) {
             unsigned blk = (emaAccept < 2.6 && steps >= 2) ? 4u : 8u;
             if (pos + blk > 2051u || limit - emitted <= 1u) {
@@ -147,7 +152,7 @@ struct Decoder {
                 continue;
             }
             uint32_t draft7[7], targetNext[8];
-            draftUs += drafter->draft(table, weights, q8Head, anchor, pos, draft7);
+            draftUs += drafter->draft(table, weights, headMode, anchor, pos, draft7);
             unsigned block[8] = {anchor, draft7[0], draft7[1], draft7[2], draft7[3], draft7[4], draft7[5], draft7[6]};
             unsigned savedPrev = ple->prev, savedPrev2 = ple->prev2;
             verifyUs += prefiller->verifyBlock(layers, ple.get(), table, drafter->vs, drafter->taps,
@@ -248,7 +253,7 @@ int main(int argc,char **argv) {
             require(argc>=3,"usage: agnes_metal WEIGHTS MODE [ARGS]");
             unsigned ctx=4096;
             if (const char *env=getenv("AGNES_CTX")) ctx=parse(env,65536);
-            int q8Dense = getenv("AGNES_Q8_DENSE") ? int(parse(getenv("AGNES_Q8_DENSE"),2)) : 0;
+            int q8Dense = getenv("AGNES_Q8_DENSE") ? int(parse(getenv("AGNES_Q8_DENSE"),3)) : 0;
             const char *drafterPath = getenv("AGNES_DRAFTER");
             std::string mode=argv[2];
             if (mode=="eval" || mode=="hidden") {
@@ -307,6 +312,88 @@ int main(int argc,char **argv) {
                     double decSec=std::chrono::duration<double>(std::chrono::steady_clock::now()-dt0).count();
                     double tps=(gen>1 && decSec>0) ? (gen-1)/decSec : 0.0;
                     std::cout<<"DONE "<<ttftMs<<" "<<tps<<" "<<gen<<std::endl;
+                }
+                return 0;
+            }
+            if (mode=="pfprof") {
+                unsigned M = argc>=4 ? parse(argv[3],2048) : 2048;
+                unsigned depth = 4;
+                Decoder d(argv[1],depth,std::max(4096u,M+16u),q8Dense);
+                std::vector<unsigned> seq(M);
+                for (unsigned i=0;i<M;++i) seq[i]=((i*131+17)%200000)+10;
+                // Warmup once
+                d.prompt(seq,Decoder::HeadMode::None);
+                unsigned Mpad = (M+63u)&~63u;
+                auto run=[&](auto fn){
+                    @autoreleasepool {
+                        auto cb=[d.gpu.queue commandBuffer];
+                        auto e=[cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                        fn(e); [e endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                        return (cb.GPUEndTime-cb.GPUStartTime)*1e6;
+                    }
+                };
+                auto &pf = *d.prefiller;
+                double t_hy = run([&](Encoder e){ for(auto &l:d.layers){ pf.hyper(e,*l,"attn_hyper_connection.",M,Mpad); pf.hyper(e,*l,"mlp_hyper_connection.",M,Mpad); }});
+                double t_ap = run([&](Encoder e){ for(auto &l:d.layers){
+                    int q8=l->q8Mode; pf.prepAct(e,pf.x,M,2560,Mpad,q8,true);
+                    if(l->global){ pf.gemm(e,l->prefix+"self_attn.q_proj.weight",M,12288,2560,Mpad,pf.x,pf.qg,q8); pf.barrier(e); pf.prepAct(e,pf.recurrent,M,6144,Mpad,q8,q8==0); pf.gemm(e,l->prefix+"self_attn.o_proj.weight",M,2560,6144,Mpad,pf.recurrent,pf.attn,q8); }
+                    else{ auto p=l->prefix+"linear_attn."; pf.gemm(e,p+"in_proj_qkv.weight",M,10240,2560,Mpad,pf.x,pf.qkv,q8); pf.gemm(e,p+"in_proj_z.weight",M,6144,2560,Mpad,pf.x,pf.z,q8); pf.barrier(e); pf.prepAct(e,pf.recurrent,M,6144,Mpad,q8,q8==0); pf.gemm(e,p+"out_proj.weight",M,2560,6144,Mpad,pf.recurrent,pf.attn,q8); }
+                    pf.barrier(e);
+                }});
+                double t_dl = run([&](Encoder e){ for(auto &l:d.layers) if(!l->global){ auto p=l->prefix+"linear_attn."; pf.dispatch1D(e,"pf_conv",(10240u+255u)/256u,256,{pf.qkv,pf.qkv,l->history,d.weights.refs.at(p+"conv1d.weight")},&M,4); pf.barrier(e); pf.dispatch1D(e,"pf_delta",6144u/8u,256,{pf.qkv,pf.a,pf.b,d.weights.refs.at(p+"A_log"),d.weights.refs.at(p+"dt_bias"),l->state,pf.recurrent},&M,4); pf.barrier(e); }});
+                double t_ga = run([&](Encoder e){ uint32_t pm[2]={0,M}; for(auto &l:d.layers) if(l->global){
+                    [e setComputePipelineState:d.gpu.pipelines.at("pf_global_attn_nax")];
+                    [e setBuffer:pf.qg offset:0 atIndex:0]; [e setBuffer:pf.qBf16 offset:0 atIndex:1];
+                    [e setBuffer:pf.kBf16 offset:0 atIndex:2]; [e setBuffer:pf.vBf16 offset:0 atIndex:3];
+                    [e setBuffer:pf.recurrent offset:0 atIndex:4]; [e setBytes:pm length:8 atIndex:5];
+                    [e dispatchThreadgroups:MTLSizeMake(24u,(M+31u)/32u,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+                    pf.barrier(e);
+                }});
+                double t_me = run([&](Encoder e){ for(auto &l:d.layers){
+                    unsigned maxT = std::min(PrefillEngine::MaxTiles, 512u+(M*10u+31u)/32u);
+                    uint32_t mt[2]={M,maxT}; unsigned maxRows=maxT*32u;
+                    std::string ep=l->prefix+"mlp.experts.";
+                    Ref wUp=d.weights.refs.at(ep+"gate_up_proj"), sbUp=d.weights.refs.at(ep+"gate_up_proj.__sb");
+                    Ref wDn=d.weights.refs.at(ep+"down_proj"), sbDn=d.weights.refs.at(ep+"down_proj.__sb");
+                    pf.dispatch1D(e,"pf_moe_tile_plan",1,256,{pf.ids,pf.probs,pf.tileExp,pf.tileBase,pf.bktTok,pf.bktProb,pf.slotToRow,pf.tileMeta},mt,8); pf.barrier(e);
+                    pf.dispatch1D(e,"pf_moe_gather_i8",(maxRows*40u+7u)/8u,256,{pf.x,pf.bktTok,pf.tileMeta,pf.moeAI8,pf.moeAMeta}); pf.barrier(e);
+                    [e setComputePipelineState:d.gpu.pipelines.at("pf_expert_up_nax8bfloat")];
+                    [e setBuffer:pf.moeAI8 offset:0 atIndex:0]; [e setBuffer:pf.moeAMeta offset:0 atIndex:1];
+                    [e setBuffer:wUp.buf offset:wUp.off atIndex:2]; [e setBuffer:sbUp.buf offset:sbUp.off atIndex:3];
+                    [e setBuffer:pf.tileExp offset:0 atIndex:4]; [e setBuffer:pf.tileBase offset:0 atIndex:5]; [e setBuffer:pf.moeGateUp offset:0 atIndex:6];
+                    [e dispatchThreadgroups:MTLSizeMake(10,maxT,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)]; pf.barrier(e);
+                    pf.dispatch1D(e,"pf_moe_swiglu_i8",(maxRows*10u+7u)/8u,256,{pf.moeGateUp,pf.bktTok,pf.tileMeta,pf.moeMidI8,pf.moeMidMeta}); pf.barrier(e);
+                    [e setComputePipelineState:d.gpu.pipelines.at("pf_expert_down_nax8bfloat")];
+                    [e setBuffer:pf.moeMidI8 offset:0 atIndex:0]; [e setBuffer:pf.moeMidMeta offset:0 atIndex:1];
+                    [e setBuffer:wDn.buf offset:wDn.off atIndex:2]; [e setBuffer:sbDn.buf offset:sbDn.off atIndex:3];
+                    [e setBuffer:pf.tileExp offset:0 atIndex:4]; [e setBuffer:pf.tileBase offset:0 atIndex:5]; [e setBuffer:pf.bktProb offset:0 atIndex:6]; [e setBuffer:pf.slotOut offset:0 atIndex:7];
+                    [e dispatchThreadgroups:MTLSizeMake(20,maxT,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)]; pf.barrier(e);
+                    pf.dispatch1D(e,"pf_moe_scatter_inject",(M*2560u+255u)/256u,256,{pf.slotOut,pf.slotToRow,pf.sharedGate,pf.moe,pf.h,pf.inj},&M,4); pf.barrier(e);
+                }});
+                double s = 56.0/depth/1e3;
+                std::cout<<"pfprof M="<<M<<" [56L extrap ms]:\n"
+                         <<"  hyper       = "<<t_hy*s<<" ms\n"
+                         <<"  attn_proj   = "<<t_ap*s<<" ms\n"
+                         <<"  delta+conv  = "<<t_dl*s<<" ms\n"
+                         <<"  global_attn = "<<t_ga*s<<" ms\n"
+                         <<"  moe_nax     = "<<t_me*s<<" ms\n"
+                         <<"  SUM         = "<<(t_hy+t_ap+t_dl+t_ga+t_me)*s<<" ms  ("<<(1e3*M/((t_hy+t_ap+t_dl+t_ga+t_me)*s))<<" tok/s)\n";
+                return 0;
+            }
+            if (mode=="pfbench") {
+                unsigned M = argc>=4 ? parse(argv[3],2048) : 2048;
+                Decoder d(argv[1],56,std::max(4096u,M+16u),q8Dense);
+                std::vector<unsigned> seq(M);
+                for (unsigned i=0;i<M;++i) seq[i]=((i*131+17)%200000)+10;
+                for (int r=0;r<3;++r) {
+                    if (d.pos) d.reset();
+                    auto t0=std::chrono::steady_clock::now();
+                    d.prompt(seq,Decoder::HeadMode::Argmax);
+                    double wallMs=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-t0).count();
+                    std::cout<<(r==0 ? "Cold" : "Warm")<<" "<<M<<"-tok 56L prefill: "
+                             <<"wall="<<wallMs<<"ms ("<<(1e3*M/wallMs)<<" tok/s) | "
+                             <<"GPU="<<(d.lastPfGpuUs/1e3)<<"ms ("<<(1e6*M/d.lastPfGpuUs)<<" tok/s) | "
+                             <<"ngram="<<(d.lastPfNgramUs/1e3)<<"ms | top1="<<d.argmaxToken()<<"\n";
                 }
                 return 0;
             }
@@ -378,23 +465,24 @@ int main(int argc,char **argv) {
                         };
                         hy+=run([&](Encoder e){ for(auto &l:d.layers){ d.prefiller->hyper(e,*l,"attn_hyper_connection.",M,Mpad); d.prefiller->hyper(e,*l,"mlp_hyper_connection.",M,Mpad); }});
                         ap+=run([&](Encoder e){ for(auto &l:d.layers){
-                            bool q8=l->q8Mode>0;
+                            int q8=l->q8Mode;
                             d.prefiller->prepAct(e,d.prefiller->x,M,2560,Mpad,q8,true);
                             if (l->global) {
+                                int q8kv = (q8==1||q8==3) ? q8 : 0;
                                 d.prefiller->gemm(e,l->prefix+"self_attn.q_proj.weight",M,12288,2560,Mpad,d.prefiller->x,d.prefiller->qg,q8);
-                                d.prefiller->gemm(e,l->prefix+"self_attn.k_proj.weight",M,512,2560,Mpad,d.prefiller->x,d.prefiller->k,l->q8Mode==1);
-                                d.prefiller->gemm(e,l->prefix+"self_attn.v_proj.weight",M,512,2560,Mpad,d.prefiller->x,d.prefiller->v,l->q8Mode==1);
+                                d.prefiller->gemm(e,l->prefix+"self_attn.k_proj.weight",M,512,2560,Mpad,d.prefiller->x,d.prefiller->k,q8kv);
+                                d.prefiller->gemm(e,l->prefix+"self_attn.v_proj.weight",M,512,2560,Mpad,d.prefiller->x,d.prefiller->v,q8kv);
                                 d.prefiller->barrier(e);
-                                d.prefiller->prepAct(e,d.prefiller->recurrent,M,6144,Mpad,q8,!q8);
+                                d.prefiller->prepAct(e,d.prefiller->recurrent,M,6144,Mpad,q8,q8==0);
                                 d.prefiller->gemm(e,l->prefix+"self_attn.o_proj.weight",M,2560,6144,Mpad,d.prefiller->recurrent,d.prefiller->attn,q8,true);
                             } else {
                                 auto p=l->prefix+"linear_attn.";
                                 d.prefiller->gemm(e,p+"in_proj_qkv.weight",M,10240,2560,Mpad,d.prefiller->x,d.prefiller->qkv,q8);
                                 d.prefiller->gemm(e,p+"in_proj_z.weight",M,6144,2560,Mpad,d.prefiller->x,d.prefiller->z,q8);
-                                d.prefiller->gemm(e,p+"in_proj_a.weight",M,48,2560,Mpad,d.prefiller->x,d.prefiller->a,false);
-                                d.prefiller->gemm(e,p+"in_proj_b.weight",M,48,2560,Mpad,d.prefiller->x,d.prefiller->b,false);
+                                d.prefiller->gemm(e,p+"in_proj_a.weight",M,48,2560,Mpad,d.prefiller->x,d.prefiller->a,0);
+                                d.prefiller->gemm(e,p+"in_proj_b.weight",M,48,2560,Mpad,d.prefiller->x,d.prefiller->b,0);
                                 d.prefiller->barrier(e);
-                                d.prefiller->prepAct(e,d.prefiller->recurrent,M,6144,Mpad,q8,!q8);
+                                d.prefiller->prepAct(e,d.prefiller->recurrent,M,6144,Mpad,q8,q8==0);
                                 d.prefiller->gemm(e,p+"out_proj.weight",M,2560,6144,Mpad,d.prefiller->recurrent,d.prefiller->attn,q8,true);
                             }
                             d.prefiller->barrier(e);
@@ -409,14 +497,14 @@ int main(int argc,char **argv) {
                             }
                         }});
                         md+=run([&](Encoder e){ for(auto &l:d.layers){
-                            bool q8=l->q8Mode>0;
+                            int q8=l->q8Mode;
                             d.prefiller->prepAct(e,d.prefiller->x,M,2560,Mpad,q8,true);
-                            d.prefiller->gemm(e,l->prefix+"mlp.gate.weight",M,512,2560,Mpad,d.prefiller->x,d.prefiller->logits,false);
-                            d.prefiller->gemm(e,l->prefix+"mlp.shared_expert_gate.weight",M,1,2560,Mpad,d.prefiller->x,d.prefiller->sharedGate,false);
+                            d.prefiller->gemm(e,l->prefix+"mlp.gate.weight",M,512,2560,Mpad,d.prefiller->x,d.prefiller->logits,0);
+                            d.prefiller->gemm(e,l->prefix+"mlp.shared_expert_gate.weight",M,1,2560,Mpad,d.prefiller->x,d.prefiller->sharedGate,0);
                             d.prefiller->gemm(e,l->prefix+"mlp.shared_expert.gate_proj.weight",M,640,2560,Mpad,d.prefiller->x,d.prefiller->gate,q8);
                             d.prefiller->gemm(e,l->prefix+"mlp.shared_expert.up_proj.weight",M,640,2560,Mpad,d.prefiller->x,d.prefiller->up,q8);
                             d.prefiller->barrier(e);
-                            d.prefiller->prepAct(e,d.prefiller->gate,M,640,Mpad,q8,!q8);
+                            d.prefiller->prepAct(e,d.prefiller->gate,M,640,Mpad,q8,q8==0);
                             d.prefiller->gemm(e,l->prefix+"mlp.shared_expert.down_proj.weight",M,2560,640,Mpad,d.prefiller->gate,d.prefiller->moe,q8,true);
                             d.prefiller->barrier(e);
                         }});
@@ -490,7 +578,9 @@ int main(int argc,char **argv) {
                 auto pfT0=std::chrono::steady_clock::now();
                 d.prompt(tokens,isLogits ? Decoder::HeadMode::Logits : Decoder::HeadMode::Argmax);
                 double pfMs=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-pfT0).count();
-                if (!isLogits) std::cerr<<"[agnes_metal] prefill="<<tokens.size()<<" tok in "<<pfMs<<"ms ("<<(1e3*tokens.size()/pfMs)<<" tok/s)\n";
+                if (!isLogits) std::cerr<<"[agnes_metal] prefill="<<tokens.size()<<" tok wall="<<pfMs<<"ms ("<<(1e3*tokens.size()/pfMs)<<" tok/s)"
+                    <<" | GPU="<<(d.lastPfGpuUs/1e3)<<"ms ("<<(1e6*tokens.size()/d.lastPfGpuUs)<<" tok/s)"
+                    <<" ngram_io="<<(d.lastPfNgramUs/1e3)<<"ms\n";
                 if (isLogits) {
                     d.writeVector(d.scores);
                 } else if (d.drafter) {

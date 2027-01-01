@@ -17,8 +17,8 @@ def main():
     cli.add_argument('--ctx',type=int,default=4096)
     cli.add_argument('--chat',action='store_true',help='wrap prompt in Agnes ChatML tags')
     cli.add_argument('--no-think',action='store_true',help='skip thinking block in --chat mode')
-    cli.add_argument('--q8-dense',type=int,nargs='?',const=1,default=0,choices=(0,1,2),
-                     help='0=BF16 dense, 1=all dense+LM head Q8, 2=selective Q8 (keep HC/PLE/KV/LM head BF16)')
+    cli.add_argument('--q8-dense',type=int,nargs='?',const=1,default=0,choices=(0,1,2,3),
+                     help='0=BF16 dense, 1=Q8 G64 dense, 2=selective Q8, 3=RHT-64 Per-Channel W8A8 (fastest!)')
     cli.add_argument('--drafter',type=Path,default=None,help='optional DFlash-2 safetensors drafter')
     cli.add_argument('--ids-only',action='store_true')
     args = cli.parse_args()
