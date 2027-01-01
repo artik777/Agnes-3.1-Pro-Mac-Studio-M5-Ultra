@@ -398,9 +398,11 @@ int main(int argc,char **argv) {
                 runK("full_hyper", [&](Encoder e){ pf.hyper(e, l, "attn_hyper_connection.", M, Mpad); });
                 runK("hc_up_q8exact8", [&](Encoder e){ uint32_t mnk[3]={M,10240,320}; pf.dispatch1D(e,"pf_q8_gemm_exact8",2560,128,{uq,usb,pf.low,pf.mix},mnk,12); });
                 runK("prep_norm_i8", [&](Encoder e){ uint32_t mkp[3]={M,10240,Mpad}; pf.dispatch1D(e,"pf_act_i8_f32",(Mpad*160u+7u)/8u,256,{pf.norm,pf.aI8,pf.aMeta},mkp,12); });
-                auto [lmq, lmsb] = d.weights.q8Refs.at("lm_head.weight");
-                runK("lm_head_nax16", [&](Encoder e){ uint32_t mnkp[4]={M,248320,2560,Mpad}; [e setComputePipelineState:d.gpu.pipelines.at("pf_w8a8_nax16")]; [e setBuffer:pf.aI8 offset:0 atIndex:0]; [e setBuffer:lmq.buf offset:lmq.off atIndex:1]; [e setBuffer:pf.aMeta offset:0 atIndex:2]; [e setBuffer:lmsb.buf offset:lmsb.off atIndex:3]; [e setBuffer:pf.lmOut offset:0 atIndex:4]; [e setBytes:mnkp length:16 atIndex:5]; [e dispatchThreadgroups:MTLSizeMake(3880,1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)]; });
-                runK("df_argmax", [&](Encoder e){ uint32_t vocab=248320u; [e setComputePipelineState:d.gpu.pipelines.at("df_argmax_rows")]; [e setBuffer:pf.lmOut offset:0 atIndex:0]; [e setBuffer:pf.argmaxIds offset:0 atIndex:1]; [e setBytes:&vocab length:4 atIndex:2]; [e dispatchThreadgroups:MTLSizeMake(M,1,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)]; });
+                if (d.weights.q8Refs.contains("lm_head.weight")) {
+                    auto [lmq, lmsb] = d.weights.q8Refs.at("lm_head.weight");
+                    runK("lm_head_nax16", [&](Encoder e){ uint32_t mnkp[4]={M,248320,2560,Mpad}; [e setComputePipelineState:d.gpu.pipelines.at("pf_w8a8_nax16")]; [e setBuffer:pf.aI8 offset:0 atIndex:0]; [e setBuffer:lmq.buf offset:lmq.off atIndex:1]; [e setBuffer:pf.aMeta offset:0 atIndex:2]; [e setBuffer:lmsb.buf offset:lmsb.off atIndex:3]; [e setBuffer:pf.lmOut offset:0 atIndex:4]; [e setBytes:mnkp length:16 atIndex:5]; [e dispatchThreadgroups:MTLSizeMake(3880,1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)]; });
+                    runK("df_argmax", [&](Encoder e){ uint32_t vocab=248320u; [e setComputePipelineState:d.gpu.pipelines.at("df_argmax_rows")]; [e setBuffer:pf.lmOut offset:0 atIndex:0]; [e setBuffer:pf.argmaxIds offset:0 atIndex:1]; [e setBytes:&vocab length:4 atIndex:2]; [e dispatchThreadgroups:MTLSizeMake(M,1,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)]; });
+                }
                 return 0;
             }
             if (mode=="pfprof") {
