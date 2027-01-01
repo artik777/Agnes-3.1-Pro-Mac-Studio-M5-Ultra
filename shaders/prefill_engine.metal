@@ -89,24 +89,35 @@ inline float2 rht64_simd(float2 v, uint lane) {
     return v * 0.125f;
 }
 
-// Fused pf_hc_norm + block_inject4 + 1-pass register-resident RHT-64 per-token int8 quantization!
-// Eliminates 2x norm re-reads + separate pf_hc_inject4 dispatch (-27 GB DRAM traffic across 112 calls!).
+// Fused (optional attn pf_inject) + pf_hc_norm + block_inject4 + 1-pass RHT-64 int8 quantization!
+// Stores norm as bfloat2 (-50% norm DRAM traffic!) and optionally fuses attn pf_inject (-9 GB h reads!).
 // Grid: M_pad TGs x 256 threads (8 SIMD groups; each SG owns 5 groups of 64 per stream = 20 float2 regs).
 [[kernel, max_total_threads_per_threadgroup(256)]]
-void pf_hc_norm_inj_rht64(device const float *h, device const bfloat *w, device const bfloat *wInj,
-                          device float *normOut, device float *injOut,
+void pf_hc_norm_inj_rht64(device float *h, device const bfloat *w, device const bfloat *wInj,
+                          device bfloat *normOut, device float *injBuf,
                           device char2 *dst_q, device float *dst_sc,
-                          constant uint2 &mp, // {M, M_pad}
+                          device const float *prevY,
+                          constant uint3 &mpf, // {M, M_pad, doInject}
                           uint m [[threadgroup_position_in_grid]],
                           uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
     threadgroup float sg_s[8];
     threadgroup float4 sg_inj[8];
-    if (m >= mp.y) return;
+    if (m >= mpf.y) return;
     ulong row2 = ulong(m) * 5120u;
-    if (m >= mp.x) {
+    if (m >= mpf.x) {
         if (!sg && !lane) dst_sc[m] = 0.f;
         for (uint g = sg; g < 160u; g += 8u) dst_q[row2 + ulong(g) * 32u + lane] = char2(0);
         return;
+    }
+    bool doInj = (mpf.z != 0u);
+    float4 prevG = doInj ? ((device const float4 *)injBuf)[m] : float4(0.f);
+    float4 prevScale = doInj ? float4(2.f * logistic(prevG.x * 0.25f), 2.f * logistic(prevG.y * 0.25f),
+                                      2.f * logistic(prevG.z * 0.25f), 2.f * logistic(prevG.w * 0.25f)) : float4(0.f);
+    device const float2 *py2 = doInj ? (device const float2 *)(prevY + ulong(m) * 2560u) : nullptr;
+    float2 yv[5];
+    if (doInj) {
+        #pragma clang loop unroll(full)
+        for (uint k = 0u; k < 5u; ++k) yv[k] = py2[(sg + k * 8u) * 32u + lane];
     }
     device const bfloat2 *wi0 = (device const bfloat2 *)wInj;
     device const bfloat2 *wi1 = (device const bfloat2 *)(wInj + 10240u);
@@ -117,15 +128,20 @@ void pf_hc_norm_inj_rht64(device const float *h, device const bfloat *w, device 
     float2 rv[20];
     #pragma clang loop unroll(full)
     for (uint s = 0u; s < 4u; ++s) {
-        device const float2 *h2 = (device const float2 *)(h + (ulong(m) * 4u + s) * 2560u);
+        device float2 *h2 = (device float2 *)(h + (ulong(m) * 4u + s) * 2560u);
         device const bfloat2 *w2 = (device const bfloat2 *)(w + s * 2560u);
-        device float2 *o2 = (device float2 *)(normOut + (ulong(m) * 4u + s) * 2560u);
+        device bfloat2 *o2 = (device bfloat2 *)(normOut + (ulong(m) * 4u + s) * 2560u);
+        float psc = prevScale[s];
         float2 hv[5];
         float ss = 0.f;
         #pragma clang loop unroll(full)
         for (uint k = 0u; k < 5u; ++k) {
             uint idx2 = (sg + k * 8u) * 32u + lane;
             float2 v = h2[idx2];
+            if (doInj) {
+                v = fma(yv[k], float2(psc), v);
+                h2[idx2] = v;
+            }
             hv[k] = v;
             ss += dot(v, v);
         }
@@ -139,7 +155,7 @@ void pf_hc_norm_inj_rht64(device const float *h, device const bfloat *w, device 
         for (uint k = 0u; k < 5u; ++k) {
             uint idx2 = (sg + k * 8u) * 32u + lane;
             float2 nv = hv[k] * inv * (1.f + float2(w2[idx2]));
-            o2[idx2] = nv;
+            o2[idx2] = bfloat2(nv);
             ulong gIdx2 = sOff2 + idx2;
             injAcc.x += dot(nv, float2(wi0[gIdx2]));
             injAcc.y += dot(nv, float2(wi1[gIdx2]));
@@ -157,7 +173,7 @@ void pf_hc_norm_inj_rht64(device const float *h, device const bfloat *w, device 
     if (!sg) {
         float4 t = lane < 8u ? sg_inj[lane] : float4(0.f);
         float4 tot = float4(simd_sum(t.x), simd_sum(t.y), simd_sum(t.z), simd_sum(t.w));
-        if (!lane) ((device float4 *)injOut)[m] = tot;
+        if (!lane) ((device float4 *)injBuf)[m] = tot;
     }
     float rmax = simd_max(lane < 8u ? sg_s[lane] : 0.f);
     float sc = max(rmax * (1.f / 127.f), 1e-20f);
@@ -174,10 +190,9 @@ void pf_hc_norm_inj_rht64(device const float *h, device const bfloat *w, device 
     }
 }
 
-// Fused pf_hc_mix + 1-pass register-resident RHT-64 per-token int8 quantization (+ optional bfloat mirror)!
-// Eliminates 112 pf_rht64_act_f32 dispatches + 70 pf_f32_to_bf16 dispatches + 112 barriers!
+// Fused pf_hc_mix (reading bfloat2 norm!) + 1-pass RHT-64 per-token int8 quantization (+ optional bfloat mirror)!
 [[kernel, max_total_threads_per_threadgroup(256)]]
-void pf_hc_mix_rht64(device const float2 *norm, device const float2 *gate,
+void pf_hc_mix_rht64(device const bfloat2 *norm, device const float2 *gate,
                      device float2 *xOut, device bfloat2 *xBfOut,
                      device char2 *dst_q, device float *dst_sc,
                      constant uint3 &mpf, // {M, M_pad, writeBf16}
@@ -207,7 +222,7 @@ void pf_hc_mix_rht64(device const float2 *norm, device const float2 *gate,
         for (uint st = 0u; st < 4u; ++st) {
             ulong o = base2 + ulong(st) * 1280u + idx2;
             float2 g = gate[o];
-            s += norm[o] * float2(logistic(g.x), logistic(g.y));
+            s += float2(norm[o]) * float2(logistic(g.x), logistic(g.y));
         }
         float2 xv = 0.25f * s;
         xOut[row2 + idx2] = xv;

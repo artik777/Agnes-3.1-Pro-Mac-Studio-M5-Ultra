@@ -137,17 +137,19 @@ struct Decoder {
         unsigned emitted = 1;
         emit(anchor);
         if (anchor==248044 || anchor==248046 || emitted>=limit) return;
-        double draftUs=0, verifyUs=0, emaAccept=3.5;
-        unsigned steps=0, totalAccepted=0;
+        double draftUs=0, verifyUs=0, emaAccept=4.0;
+        unsigned steps=0, totalAccepted=0, fallbackToks=0;
+        bool bypassed=false;
         auto t0=std::chrono::steady_clock::now();
         int headMode = (q8ModeVal == 1 || q8ModeVal == 3) ? q8ModeVal : 0;
         while (emitted < limit) {
-            unsigned blk = (emaAccept < 2.6 && steps >= 2) ? 4u : 8u;
-            if (pos + blk > 2051u || limit - emitted <= 1u) {
+            if (!bypassed && steps >= 6 && emaAccept < 2.4) bypassed = true;
+            unsigned blk = (emaAccept < 2.6 && steps >= 3) ? 4u : 8u;
+            if (bypassed || pos + blk > 2051u || limit - emitted <= 1u) {
                 step(anchor, HeadMode::Argmax);
                 anchor = argmaxToken();
                 emit(anchor);
-                ++emitted;
+                ++emitted; ++fallbackToks;
                 if (anchor==248044 || anchor==248046) break;
                 continue;
             }
@@ -189,11 +191,12 @@ struct Decoder {
             if (stopped) break;
         }
         double wallSec = std::chrono::duration<double>(std::chrono::steady_clock::now()-t0).count();
-        if (logStats && steps) {
+        if (logStats && (steps || fallbackToks)) {
             std::cerr<<"[agnes_metal DFlash-2] gen="<<(emitted-1)<<" tok in "<<(wallSec*1e3)<<"ms ("
                      <<((emitted-1)/wallSec)<<" tok/s) | steps="<<steps
-                     <<" accept="<<(double(totalAccepted)/steps)<<" tok/step"
-                     <<" | draft="<<(draftUs/steps)/1e3<<"ms verify="<<(verifyUs/steps)/1e3<<"ms\n";
+                     <<" accept="<<(steps ? double(totalAccepted)/steps : 0.0)<<" tok/step"
+                     <<" | draft="<<(steps ? (draftUs/steps)/1e3 : 0.0)<<"ms verify="<<(steps ? (verifyUs/steps)/1e3 : 0.0)
+                     <<"ms | c1_fallback="<<fallbackToks<<"\n";
         }
     }
     unsigned argmaxToken() const {
@@ -394,13 +397,13 @@ int main(int argc,char **argv) {
                     Ref wDn=d.weights.refs.at(ep+"down_proj"), sbDn=d.weights.refs.at(ep+"down_proj.__sb");
                     pf.dispatch1D(e,"pf_moe_tile_plan",1,256,{pf.ids,pf.probs,pf.tileExp,pf.tileBase,pf.bktTok,pf.bktProb,pf.slotToRow,pf.tileMeta},mt,8); pf.barrier(e);
                     pf.dispatch1D(e,"pf_moe_gather_i8",(maxRows*40u+7u)/8u,256,{pf.x,pf.bktTok,pf.tileMeta,pf.moeAI8,pf.moeAMeta}); pf.barrier(e);
-                    [e setComputePipelineState:d.gpu.pipelines.at("pf_expert_up_nax8bfloat")];
+                    [e setComputePipelineState:d.gpu.pipelines.at(l->expFp16[0] ? "pf_expert_up_nax8half" : "pf_expert_up_nax8bfloat")];
                     [e setBuffer:pf.moeAI8 offset:0 atIndex:0]; [e setBuffer:pf.moeAMeta offset:0 atIndex:1];
                     [e setBuffer:wUp.buf offset:wUp.off atIndex:2]; [e setBuffer:sbUp.buf offset:sbUp.off atIndex:3];
                     [e setBuffer:pf.tileExp offset:0 atIndex:4]; [e setBuffer:pf.tileBase offset:0 atIndex:5]; [e setBuffer:pf.moeGateUp offset:0 atIndex:6];
                     [e dispatchThreadgroups:MTLSizeMake(20,maxT,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)]; pf.barrier(e);
                     pf.dispatch1D(e,"pf_moe_swiglu_i8",(maxRows*10u+7u)/8u,256,{pf.moeGateUp,pf.bktTok,pf.tileMeta,pf.moeMidI8,pf.moeMidMeta}); pf.barrier(e);
-                    [e setComputePipelineState:d.gpu.pipelines.at("pf_expert_down_nax8bfloat")];
+                    [e setComputePipelineState:d.gpu.pipelines.at(l->expFp16[1] ? "pf_expert_down_nax8half" : "pf_expert_down_nax8bfloat")];
                     [e setBuffer:pf.moeMidI8 offset:0 atIndex:0]; [e setBuffer:pf.moeMidMeta offset:0 atIndex:1];
                     [e setBuffer:wDn.buf offset:wDn.off atIndex:2]; [e setBuffer:sbDn.buf offset:sbDn.off atIndex:3];
                     [e setBuffer:pf.tileExp offset:0 atIndex:4]; [e setBuffer:pf.tileBase offset:0 atIndex:5]; [e setBuffer:pf.bktProb offset:0 atIndex:6]; [e setBuffer:pf.slotOut offset:0 atIndex:7];

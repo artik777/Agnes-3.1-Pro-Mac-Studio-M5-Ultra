@@ -213,13 +213,14 @@ struct PrefillEngine {
     }
 
     void hyper(Encoder e, const DecoderLayer &l, const std::string &p, unsigned M, unsigned Mpad,
-               bool writeBf16=false) {
+               bool writeBf16=false, bool fuseAttnInject=false) {
         int q8 = (l.q8Mode == 1 || l.q8Mode == 3) ? l.q8Mode : 0;
         Ref nw = weights.refs.at(l.prefix + p + "hc_norm.weight");
         if (q8 == 3) {
             uint32_t mp[2] = {M, Mpad};
+            uint32_t mpfInj[3] = {M, Mpad, fuseAttnInject ? 1u : 0u};
             Ref wi = weights.refs.at(l.prefix + p + "block_inject_weight.weight");
-            dispatch1D(e, "pf_hc_norm_inj_rht64", Mpad, 256, {h, nw, wi, norm, inj, aI8, aMeta}, mp, 8);
+            dispatch1D(e, "pf_hc_norm_inj_rht64", Mpad, 256, {h, nw, wi, norm, inj, aI8, aMeta, attn}, mpfInj, 12);
             barrier(e);
             gemm(e, l.prefix + p + "input_mix_weight_down.weight", M, 320, 10240, Mpad, norm, low, q8, true);
             barrier(e);
@@ -372,10 +373,12 @@ struct PrefillEngine {
             gemm(e, p + "out_proj.weight", M, 2560, 6144, Mpad, recurrent, attn, q8, true);
             barrier(e);
         }
-        dispatch1D(e, "pf_inject", (M*10240u+255u)/256u, 256, {h, attn, inj}, &M, 4);
-        barrier(e);
+        if (q8 != 3) {
+            dispatch1D(e, "pf_inject", (M*10240u+255u)/256u, 256, {h, attn, inj}, &M, 4);
+            barrier(e);
+        }
 
-        hyper(e, l, "mlp_hyper_connection.", M, Mpad, true);
+        hyper(e, l, "mlp_hyper_connection.", M, Mpad, true, q8 == 3);
         if (q8 != 3) prepAct(e, x, M, 2560, Mpad, q8, true);
         gemm(e, l.prefix + "mlp.gate.weight", M, 512, 2560, Mpad, x, logits, 0);
         gemm(e, l.prefix + "mlp.shared_expert_gate.weight", M, 1, 2560, Mpad, x, sharedGate, 0);
