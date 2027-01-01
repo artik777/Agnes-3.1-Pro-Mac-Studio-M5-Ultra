@@ -2,11 +2,13 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <array>
+#include <atomic>
 #include <cstring>
 #include <fcntl.h>
 #include <map>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -149,6 +151,7 @@ struct Weights {
     std::map<std::string, Entry> index;
     std::map<std::string, Buffer> buffers;
     std::map<std::string, NSData *> mapped;
+    size_t totalBytes = 0;
 
     explicit Weights(Metal &m) : gpu(m) {}
     void add(NSString *path) {
@@ -203,6 +206,8 @@ struct Weights {
     Buffer get(const std::string &name, NSArray *shape, NSString *type = @"BF16") {
         auto s = locate(name, shape, type);
         if (auto it = buffers.find(name); it != buffers.end()) return it->second;
+        // Hard safety guard well below M5 Ultra's 240 GiB wired GPU limit (never risk swap/OOM).
+        require(totalBytes + s.length <= (180ull << 30), "Safety cap: GPU allocation would exceed 180 GiB");
         Buffer b = [gpu.device newBufferWithLength:s.length options:MTLResourceStorageModeShared];
         require(b != nil, "Cannot allocate: " + name);
         int fd = open(s.path.c_str(), O_RDONLY);
@@ -217,6 +222,7 @@ struct Weights {
             got += size_t(r);
         }
         close(fd);
+        totalBytes += s.length;
         buffers.emplace(name, b);
         return b;
     }

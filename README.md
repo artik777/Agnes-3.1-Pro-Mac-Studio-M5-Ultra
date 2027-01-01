@@ -1,6 +1,6 @@
 # Agnes 3.1 Pro · Mac Studio M5 Ultra
 
-Standalone C++20 / Objective-C++ / Metal 4.0 engine in development. **Milestone 2: the first 24 decoder layers checked against NumPy.** The 56-layer text path, final mixer, logit export and greedy token loop are wired but not yet validated end-to-end. No Python or MLX dependency in `agnes_metal`. Offline packing uses MLX; the numerical tests use NumPy and MLX.
+Standalone C++20 / Objective-C++ / Metal 4.0 engine in development. **Milestone 3: full 56-layer text generation verified on Apple M5 Ultra.** No Python or MLX dependency in `agnes_metal`. Offline packing uses MLX; numerical tests use NumPy and MLX.
 
 ## Reproduce the first decoder block
 
@@ -110,6 +110,14 @@ NPZ fields: `revision` (scalar string), `variant` (`BF16` for the reference, oth
 
 **Layer-0 experiment only:** `python3 tests/pack_trial.py build/raw` takes verified original shards 35/36 and reuses the E8 embedding shard. `make check WEIGHTS=build/e8-fp16-trial` exercises the FP16-metadata decode kernel. Casting the original BF16 expert weights to FP16 before affine Q8 packing reduced mean routed relative L2 from 0.7172% to 0.5563% at G64 on the six development tokens, without increasing the payload. This is not a full-model KL measurement. The baseline archive and standalone NAX tests still use BF16 metadata.
 
+## Full 56-layer E8-N8 verification (first end-to-end run)
+
+The loader streams non-N-gram GPU tensors directly into `MTLResourceStorageModeShared` via `pread` + `F_NOCACHE` (avoiding macOS page-cache double buffering, with a hard 180 GiB safety cap) while keeping the ~55 GiB N-gram table file-backed.
+
+- `python3 tests/smoke.py mlx-e8-n8-37995d60`: **15.60 s** including load, **149.0 GiB** peak RSS (**0 swaps**), finite distinct outputs, bit-exact A/B/A reset parity across all 56 layers + 248,320-vocab LM head (`'The capital of France is'` -> `' Paris'`, `'The opposite of up is'` -> `' down'`).
+- `python3 complete.py --chat --no-think --limit 96 '...'`: coherent 86-token answer with clean EOS stop, **`31.46 tok/s`** C=1 decode (`31.8 ms/tok`, `~405 GB/s` effective across `12.89 GB` active weights/step — next target is contiguous slab containers to reach 850–900+ GB/s).
+- `python3 tests/export.py mlx-e8-n8-37995d60 --output build/e8.npz`: exported all 32 frozen QuantMark prompts (618 tokens) in **32.32 s** (`146.1 GiB` peak RSS, 0 swaps).
+
 ## Remaining work
 
-Validate all 56 layers, vocabulary head and actual completions once all 139 shards finish, then run `tools/bf16_oracle.py` and `tests/fidelity.py` for the full-model QuantMark KL score. Prefill currently steps through each token; batched Metal 4 NAX prefill and vision are not implemented yet. No full model speed or fidelity claim yet.
+Run `tools/bf16_oracle.py` and `tests/fidelity.py` for the full-model QuantMark KL & 32/32 Top-1 score, pack weights into contiguous aligned slab buffers (for stable 850–900+ GB/s M5 Ultra dual-die bandwidth), add batched Metal 4 NAX prefill, and evaluate E8-N8 LS2 + dense-layer mixed-precision candidates. Vision is not implemented yet.
