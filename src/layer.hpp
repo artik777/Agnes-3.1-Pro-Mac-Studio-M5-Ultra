@@ -9,7 +9,7 @@ struct Workspace {
     Buffer idxQk, idxScores, idxSelected;
     Buffer logits, gate, sharedGate, mid;
     Buffer tileVal, tileId, argmaxOut;
-    Buffer actI8, actSc;
+    Buffer actI8, actSc, midI8, midSc;
 
     Workspace(Metal &gpu, unsigned maxCtx)
         : norm(gpu.floats(10240)), low(gpu.floats(320)), mix(gpu.floats(10240)),
@@ -20,7 +20,9 @@ struct Workspace {
           logits(gpu.floats(512)), gate(gpu.floats(640)), sharedGate(gpu.floats(1)), mid(gpu.floats(10*640)),
           tileVal(gpu.floats(15520)), tileId(gpu.floats(15520)), argmaxOut(gpu.floats(2)),
           actI8([gpu.device newBufferWithLength:10240 options:MTLResourceStorageModeShared]),
-          actSc(gpu.floats(1)) {}
+          actSc(gpu.floats(1)),
+          midI8([gpu.device newBufferWithLength:10*640 options:MTLResourceStorageModeShared]),
+          midSc(gpu.floats(10)) {}
 };
 
 // Single-stream decode; all layers update the same four residual streams.
@@ -183,12 +185,23 @@ struct DecoderLayer {
         unsigned rows = down ? 2560 : 1280, width = down ? 640 : 2560;
         auto desc = weights.index.at(p).desc;
         unsigned bits = [desc[@"shape"] isEqual:@[@512,@(rows),@(width/4)]] ? 8 : 6;
-        auto w = weights.getExpertW(p,@[@512,@(rows),@(width*bits/32)],bits);
-        NSArray *shape = @[@512,@(rows),@(width/64)];
         auto meta = weights.index.at(p+".scales").desc;
         bool fp16 = bits==8 && [meta[@"dtype"] isEqual:@"F16"];
         expBits[down ? 1 : 0] = bits;
         expFp16[down ? 1 : 0] = fp16;
+        if (q8Mode == 3 && bits == 8u) {
+            auto [w, sc] = weights.getExpertPC(p, rows, width, fp16);
+            if (down) {
+                gpu.dispatch("rht64_act10",10,256,{ws.mid,ws.midI8,ws.midSc});
+                gpu.barrier();
+                gpu.dispatch("pc_expert_down_combine",2560/4,128,{w,sc,ids,probs,ws.midI8,ws.midSc,ws.sharedGate,moe,h,ws.injection});
+            } else {
+                gpu.dispatch("pc_expert_up",6400/8,256,{w,sc,ids,ws.actI8,ws.actSc,ws.mid});
+            }
+            return;
+        }
+        auto w = weights.getExpertW(p,@[@512,@(rows),@(width*bits/32)],bits);
+        NSArray *shape = @[@512,@(rows),@(width/64)];
         NSString *dtype = fp16 ? @"F16" : @"BF16";
         unsigned centerMode = (bits == 8u) ? (fp16 ? 2u : 1u) : 0u;
         auto sb = weights.getInterleavedSB(p,shape,dtype,centerMode);
@@ -220,9 +233,12 @@ struct DecoderLayer {
         gpu.barrier();
         gpu.dispatch("route",1,32,{ws.logits,ids,probs});
         if (q8Mode == 3) {
+            // Keep ws.actI8 holding x for pc_expert_up! Wait for routed(false) BEFORE actRht1(ws.gate)!
+            gpu.barrier();
+            routed(false);
+            gpu.barrier();
             actRht1(ws.gate);
             linear("mlp.shared_expert.down_proj",ws.gate,moe);
-            routed(false);
         } else {
             linear("mlp.shared_expert.down_proj",ws.gate,moe);
             gpu.barrier();

@@ -350,9 +350,30 @@ int main(int argc,char **argv) {
                     pf.barrier(e);
                 }});
                 double t_me = run([&](Encoder e){ for(auto &l:d.layers){
+                    std::string ep=l->prefix+"mlp.experts.";
+                    if (l->q8Mode == 3) {
+                        auto [wUp, scUp] = d.weights.q8Refs.at(ep+"gate_up_proj.__pc");
+                        auto [wDn, scDn] = d.weights.q8Refs.at(ep+"down_proj.__pc");
+                        unsigned maxT = std::min(840u, 512u+(M*10u+63u)/64u);
+                        uint32_t mt[2]={M,maxT}; unsigned maxRows=maxT*64u;
+                        pf.dispatch1D(e,"pf_moe_tile_plan64",1,256,{pf.ids,pf.probs,pf.tileExp,pf.tileBase,pf.bktTok,pf.bktProb,pf.slotToRow,pf.tileMeta},mt,8); pf.barrier(e);
+                        pf.dispatch1D(e,"pf_moe_gather_pc",maxRows,256,{pf.aI8,pf.aMeta,pf.bktTok,pf.tileMeta,pf.moeAI8,pf.moeAMeta}); pf.barrier(e);
+                        [e setComputePipelineState:d.gpu.pipelines.at("pf_expert_up_pc_nax")];
+                        [e setBuffer:pf.moeAI8 offset:0 atIndex:0]; [e setBuffer:pf.moeAMeta offset:0 atIndex:1];
+                        [e setBuffer:wUp.buf offset:wUp.off atIndex:2]; [e setBuffer:scUp.buf offset:scUp.off atIndex:3];
+                        [e setBuffer:pf.tileExp offset:0 atIndex:4]; [e setBuffer:pf.tileBase offset:0 atIndex:5]; [e setBuffer:pf.moeGateUp offset:0 atIndex:6];
+                        [e dispatchThreadgroups:MTLSizeMake(10,maxT,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)]; pf.barrier(e);
+                        pf.dispatch1D(e,"pf_moe_swiglu_rht64_pc",maxRows,256,{pf.moeGateUp,pf.bktTok,pf.tileMeta,pf.moeMidI8,pf.moeMidMeta}); pf.barrier(e);
+                        [e setComputePipelineState:d.gpu.pipelines.at("pf_expert_down_pc_nax")];
+                        [e setBuffer:pf.moeMidI8 offset:0 atIndex:0]; [e setBuffer:pf.moeMidMeta offset:0 atIndex:1];
+                        [e setBuffer:wDn.buf offset:wDn.off atIndex:2]; [e setBuffer:scDn.buf offset:scDn.off atIndex:3];
+                        [e setBuffer:pf.tileExp offset:0 atIndex:4]; [e setBuffer:pf.tileBase offset:0 atIndex:5]; [e setBuffer:pf.bktProb offset:0 atIndex:6]; [e setBuffer:pf.slotOut offset:0 atIndex:7];
+                        [e dispatchThreadgroups:MTLSizeMake(20,maxT,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)]; pf.barrier(e);
+                        pf.dispatch1D(e,"pf_moe_scatter_inject",(M*2560u+255u)/256u,256,{pf.slotOut,pf.slotToRow,pf.sharedGate,pf.moe,pf.h,pf.inj},&M,4); pf.barrier(e);
+                        continue;
+                    }
                     unsigned maxT = std::min(PrefillEngine::MaxTiles, 512u+(M*10u+31u)/32u);
                     uint32_t mt[2]={M,maxT}; unsigned maxRows=maxT*32u;
-                    std::string ep=l->prefix+"mlp.experts.";
                     Ref wUp=d.weights.refs.at(ep+"gate_up_proj"), sbUp=d.weights.refs.at(ep+"gate_up_proj.__sb");
                     Ref wDn=d.weights.refs.at(ep+"down_proj"), sbDn=d.weights.refs.at(ep+"down_proj.__sb");
                     pf.dispatch1D(e,"pf_moe_tile_plan",1,256,{pf.ids,pf.probs,pf.tileExp,pf.tileBase,pf.bktTok,pf.bktProb,pf.slotToRow,pf.tileMeta},mt,8); pf.barrier(e);

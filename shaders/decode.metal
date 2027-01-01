@@ -292,6 +292,126 @@ void pc_lm_argmax_p1(device const char *wq, device const float *wsc,
     }
 }
 
+// In-place repack G64 expert weights (centered s8 + Scale2) -> RHT-64 Per-Channel signed int8 + float scale[512*rows].
+// 1 TG x 256 threads per row (completely disjoint rows -> 100% race-free in-place, saves 8.8 GiB RAM!).
+template <typename Scale2>
+[[kernel, max_total_threads_per_threadgroup(256)]]
+void repack_expert_rht64_pc(device char2 *w, device const Scale2 *sb, device float *dst_sc,
+                            constant uint2 &rg, // {total_rows (512*rows), G (K/64)}
+                            uint r [[threadgroup_position_in_grid]],
+                            uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float sg_am[8];
+    uint total_rows = rg.x, G = rg.y;
+    if (r >= total_rows) return;
+    ulong row2 = ulong(r) * (G * 32u);
+    device const Scale2 *rsb = sb + ulong(r) * G;
+    float am = 0.f;
+    for (uint g = sg; g < G; g += 8u) {
+        float2 p = float2(rsb[g]);
+        float2 v = float2(w[row2 + ulong(g) * 32u + lane]) * p.x + p.y;
+        v = rht64_simd(v, lane);
+        am = max(am, max(abs(v.x), abs(v.y)));
+    }
+    am = simd_max(am);
+    if (!lane) sg_am[sg] = am;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float rmax = simd_max(lane < 8u ? sg_am[lane] : 0.f);
+    float sc = max(rmax * (1.f / 127.f), 1e-20f);
+    float inv = rmax > 0.f ? 127.f / rmax : 0.f;
+    if (!sg && !lane) dst_sc[r] = sc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint g = sg; g < G; g += 8u) {
+        ulong idx2 = row2 + ulong(g) * 32u + lane;
+        float2 p = float2(rsb[g]);
+        float2 v = float2(w[idx2]) * p.x + p.y;
+        v = rht64_simd(v, lane);
+        w[idx2] = char2(clamp(rint(v * inv), -127.f, 127.f));
+    }
+}
+template [[host_name("repack_expert_rht64_pcbfloat")]] kernel void repack_expert_rht64_pc<bfloat2>(device char2*, device const bfloat2*, device float*, constant uint2&, uint, uint, uint);
+template [[host_name("repack_expert_rht64_pchalf")]]   kernel void repack_expert_rht64_pc<half2>(device char2*, device const half2*, device float*, constant uint2&, uint, uint, uint);
+
+// 10-slot RHT-64 activation quantizer for pc_expert_down_combine (10 TGs x 256 threads, K=640).
+[[kernel, max_total_threads_per_threadgroup(256)]]
+void rht64_act10(device const float2 *mid, device char2 *dst, device float *dst_sc,
+                 uint slot [[threadgroup_position_in_grid]],
+                 uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float sg_am[8];
+    ulong base2 = ulong(slot) * 320u;
+    float am = 0.f;
+    for (uint g = sg; g < 10u; g += 8u) {
+        float2 v = rht64_simd(mid[base2 + ulong(g) * 32u + lane], lane);
+        am = max(am, max(abs(v.x), abs(v.y)));
+    }
+    am = simd_max(am);
+    if (!lane) sg_am[sg] = am;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float rmax = simd_max(lane < 8u ? sg_am[lane] : 0.f);
+    float sc = max(rmax * (1.f / 127.f), 1e-20f);
+    float inv = rmax > 0.f ? 127.f / rmax : 0.f;
+    if (!sg && !lane) dst_sc[slot] = sc;
+    for (uint g = sg; g < 10u; g += 8u) {
+        ulong idx2 = base2 + ulong(g) * 32u + lane;
+        float2 v = rht64_simd(mid[idx2], lane);
+        dst[idx2] = char2(clamp(rint(v * inv), -127.f, 127.f));
+    }
+}
+
+// Pure integer i8_u4 expert_up for RHT-64 PC experts (1,170 GB/s path!).
+[[kernel, max_total_threads_per_threadgroup(256)]]
+void pc_expert_up(device const char *w, device const float *wsc,
+                  device const uint *ids, device const char *xi, device const float *xsc,
+                  device float *out, ROW) {
+    uint id = ids[row / 640u], r = row % 640u;
+    ulong row_g = ulong(id) * 1280u + r, row_u = row_g + 640u;
+    device const uint4 *x4 = (device const uint4 *)xi;
+    device const uint4 *wg = (device const uint4 *)(w + row_g * 2560u);
+    device const uint4 *wu = (device const uint4 *)(w + row_u * 2560u);
+    int ag = 0, au = 0;
+    #pragma clang loop unroll(full)
+    for (uint it = 0u; it < 5u; ++it) {
+        uint c = it * 32u + lane;
+        uint4 xv = x4[c], vg = wg[c], vu = wu[c];
+        ag += i8_dot4(vg.x, xv.x) + i8_dot4(vg.y, xv.y) + i8_dot4(vg.z, xv.z) + i8_dot4(vg.w, xv.w);
+        au += i8_dot4(vu.x, xv.x) + i8_dot4(vu.y, xv.y) + i8_dot4(vu.z, xv.z) + i8_dot4(vu.w, xv.w);
+    }
+    float asc = xsc[0];
+    float g = float(simd_sum(ag)) * wsc[row_g] * asc;
+    float u = float(simd_sum(au)) * wsc[row_u] * asc;
+    if (!lane) out[row] = silu(g) * u;
+}
+
+// Pure integer i8_u4 10-expert down_proj + combine + inject for RHT-64 PC experts!
+[[kernel, max_total_threads_per_threadgroup(128)]]
+void pc_expert_down_combine(device const char *w, device const float *wsc,
+                            device const uint *ids, device const float *probs,
+                            device const char *midI8, device const float *midSc,
+                            device const float *sharedGate, device float *moe,
+                            device float *h, device const float *inj, ROW) {
+    float total = 0.f;
+    for (uint slot = 0u; slot < 10u; ++slot) {
+        uint id = ids[slot];
+        ulong erow = ulong(id) * 2560u + row;
+        device const uint4 *w16 = (device const uint4 *)(w + erow * 640u);
+        device const uint4 *x16 = (device const uint4 *)(midI8 + slot * 640u);
+        uint4 wv = w16[lane], xv = x16[lane];
+        int d = i8_dot4(wv.x, xv.x) + i8_dot4(wv.y, xv.y) + i8_dot4(wv.z, xv.z) + i8_dot4(wv.w, xv.w);
+        if (lane < 8u) {
+            uint4 wv2 = w16[32u + lane], xv2 = x16[32u + lane];
+            d += i8_dot4(wv2.x, xv2.x) + i8_dot4(wv2.y, xv2.y) + i8_dot4(wv2.z, xv2.z) + i8_dot4(wv2.w, xv2.w);
+        }
+        total = fma(float(simd_sum(d)), probs[slot] * wsc[erow] * midSc[slot], total);
+    }
+    if (!lane) {
+        float val = total + moe[row] * logistic(sharedGate[0]);
+        moe[row] = val;
+        h[row] += val * (2.f * logistic(inj[0] * 0.25f));
+        h[2560u + row] += val * (2.f * logistic(inj[1] * 0.25f));
+        h[5120u + row] += val * (2.f * logistic(inj[2] * 0.25f));
+        h[7680u + row] += val * (2.f * logistic(inj[3] * 0.25f));
+    }
+}
+
 // In-place XOR 0x80 flips uint8 [0..255] -> centered signed int8 [-128..127] for Metal 4 NAX!
 [[kernel, max_total_threads_per_threadgroup(256)]]
 void flip_u8_to_s8(device uint *w, constant uint &n_u32, IDX) {

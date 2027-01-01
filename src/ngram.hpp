@@ -2,14 +2,17 @@
 #include "metal.hpp"
 #include <bit>
 #include <dispatch/dispatch.h>
+#include <sys/mman.h>
 
 namespace agnes {
-// File-backed PLE N-gram table: 48 tiny reads per decode token (16 heads x {q, s, b})
-// issued concurrently via GCD pread() instead of 48 serial mmap page faults.
+// File-backed PLE N-gram table: 48-way parallel pread for single-token decode
+// + zero-syscall mapped parallel gather for batched prefill (M >= 32).
 struct NGram {
     static constexpr unsigned rows = 2500012, eos = 248044;
-    struct Part { int fd; size_t qOff, sOff, bOff; };
+    struct Part { int fd; size_t qOff, sOff, bOff; const uint8_t *qPtr, *sPtr, *bPtr; };
+    struct Map { void *ptr; size_t len; };
     std::map<std::string, int> fds;
+    std::map<std::string, Map> maps;
     std::array<Part,128> parts{};
     std::array<uint64_t,3> mul;
     std::array<uint64_t,16> offsets, sizes;
@@ -38,12 +41,19 @@ struct NGram {
             if (it==fds.end()) {
                 int fd=open(sq.path.c_str(),O_RDONLY);
                 require(fd>=0,"Cannot open PLE shard: "+sq.path);
+                off_t fsz=lseek(fd,0,SEEK_END);
+                void *mp=mmap(nullptr,size_t(fsz),PROT_READ,MAP_PRIVATE,fd,0);
+                require(mp!=MAP_FAILED,"Cannot mmap PLE shard: "+sq.path);
                 it=fds.emplace(sq.path,fd).first;
+                maps.emplace(sq.path,Map{mp,size_t(fsz)});
             }
-            parts[i]={it->second,sq.offset,ss.offset,sb.offset};
+            auto *base=static_cast<const uint8_t*>(maps.at(sq.path).ptr);
+            parts[i]={it->second,sq.offset,ss.offset,sb.offset,
+                      base+sq.offset,base+ss.offset,base+sb.offset};
         }
     }
     ~NGram() {
+        for (auto &[_, m] : maps) munmap(m.ptr, m.len);
         for (auto &[_, fd] : fds) close(fd);
     }
     NGram(const NGram &) = delete;
@@ -108,13 +118,36 @@ struct NGram {
             prev2=tok==eos ? eos : prev;
             prev=tok;
         }
-        std::vector<uint8_t> qbuf(size_t(M)*16u*160u), sbuf(size_t(M)*16u*10u), bbuf(size_t(M)*16u*10u);
-        uint8_t *qp=qbuf.data(), *sp=sbuf.data(), *bp=bbuf.data();
+        float *out=static_cast<float*>(dstBuf.contents);
         const uint32_t *idxPtr=allIdx.data();
         const auto *partsPtr=parts.data();
+        dispatch_queue_t q=dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE,0);
+        if (M >= 32u) {
+            unsigned nWorkers = 32u;
+            size_t totalSlots = size_t(M) * 16u;
+            dispatch_apply(nWorkers, q, ^(size_t w) {
+                size_t lo = (w * totalSlots) / nWorkers, hi = ((w + 1) * totalSlots) / nWorkers;
+                for (size_t slot = lo; slot < hi; ++slot) {
+                    unsigned id = idxPtr[slot];
+                    const auto &part = partsPtr[id / rows];
+                    size_t r = id % rows;
+                    const uint8_t *rq = part.qPtr + r * 160u;
+                    const uint8_t *rs = part.sPtr + r * 10u;
+                    const uint8_t *rb = part.bPtr + r * 10u;
+                    float *d = out + slot * 160u;
+                    for (unsigned g = 0; g < 5; ++g) {
+                        float scale = bf(rs + 2*g), bias = bf(rb + 2*g);
+                        const uint8_t *gq = rq + 32*g;
+                        for (unsigned k = 0; k < 32; ++k) d[32*g + k] = scale * gq[k] + bias;
+                    }
+                }
+            });
+            return;
+        }
+        std::vector<uint8_t> qbuf(size_t(M)*16u*160u), sbuf(size_t(M)*16u*10u), bbuf(size_t(M)*16u*10u);
+        uint8_t *qp=qbuf.data(), *sp=sbuf.data(), *bp=bbuf.data();
         std::atomic<bool> ok{true};
         std::atomic<bool> *okp=&ok;
-        dispatch_queue_t q=dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE,0);
         dispatch_apply(size_t(M)*48u, q, ^(size_t task) {
             size_t slot=task/3, kind=task%3;
             unsigned id=idxPtr[slot];
@@ -127,7 +160,7 @@ struct NGram {
             if (got!=(kind==0 ? 160 : 10)) okp->store(false);
         });
         require(ok.load(),"PLE batch pread failed");
-        float *dst=static_cast<float*>(dstBuf.contents);
+        float *dst=out;
         for (size_t slot=0;slot<size_t(M)*16u;++slot) {
             for (unsigned g=0;g<5;++g) {
                 float scale=bf(sp+slot*10u+2*g), bias=bf(bp+slot*10u+2*g);

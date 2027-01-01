@@ -16,7 +16,7 @@ struct VerifyState {
 // Batched Metal 4 NAX prefill (chunks of M <= 64 tokens) sharing exact weights & state
 // with DecoderLayer. Zero weight duplication (~24 MB scratch workspace only).
 struct PrefillEngine {
-    static constexpr unsigned MaxM = 2048, MaxTiles = 1280, MaxPadRows = MaxTiles * 32;
+    static constexpr unsigned MaxM = 2048, MaxTiles = 1280, MaxPadRows = 840 * 64;
     Metal &gpu;
     Weights &weights;
     Buffer h, norm, low, mix, inj, x, aBf16, aI8, aMeta, pleEmb;
@@ -210,7 +210,7 @@ struct PrefillEngine {
             uint32_t mp[2] = {M, Mpad};
             dispatch1D(e, "pf_hc_norm_rht64", Mpad, 256, {h, nw, norm, aI8, aMeta}, mp, 8);
             barrier(e);
-            gemm(e, l.prefix + p + "block_inject_weight.weight", M, 4, 10240, Mpad, norm, inj, 0);
+            dispatch1D(e, "pf_hc_inject4", M, 256, {weights.refs.at(l.prefix + p + "block_inject_weight.weight"), norm, inj}, &M, 4);
             gemm(e, l.prefix + p + "input_mix_weight_down.weight", M, 320, 10240, Mpad, norm, low, q8, true);
             barrier(e);
             dispatch1D(e, "pf_hc_act_rht64", Mpad, 160, {low, aI8, aMeta}, mp, 8);
@@ -355,8 +355,59 @@ struct PrefillEngine {
         dispatch1D(e, "pf_route", (M+7u)/8u, 256, {logits, ids, probs}, &M, 4);
         dispatch1D(e, "pf_swiglu", (ngate+255u)/256u, 256, {gate, up}, &ngate, 4);
         barrier(e);
-        prepAct(e, gate, M, 640, Mpad, q8, q8==0);
         std::string ep = l.prefix + "mlp.experts.";
+        if (q8 == 3 && l.expBits[0] == 8u && l.expBits[1] == 8u) {
+            // Wave 9: 200 TOPS single-call dynamic_extent RHT-64 PC NAX MoE!
+            auto [wUp, scUp] = weights.q8Refs.at(ep + "gate_up_proj.__pc");
+            auto [wDn, scDn] = weights.q8Refs.at(ep + "down_proj.__pc");
+            if (M <= 8u) {
+                // aI8 & aMeta STILL hold x from prepAct(x)! Run pf_pc_expert_up_grp BEFORE prepAct(gate)!
+                dispatch1D(e, "pf_moe_group", 1, 32, {ids, probs, uniqIds, uniqMask, uniqSlots, uniqProbs, numUniq}, &M, 4);
+                barrier(e);
+                dispatch1D(e, "pf_pc_expert_up_grp", (80u*640u)/4u, 128, {wUp, scUp, uniqIds, uniqMask, uniqSlots, aI8, aMeta, mid});
+                barrier(e);
+                // Now quantize mid[M*10, 640] into moeMidI8/moeMidMeta AND quantize gate[M, 640] for shared_down!
+                uint32_t mkpMid[3] = {M * 10u, 640u, M * 10u};
+                dispatch1D(e, "pf_rht64_act_f32", M * 10u, 256, {mid, moeMidI8, moeMidMeta}, mkpMid, 12);
+                prepAct(e, gate, M, 640, Mpad, q8, false);
+                gemm(e, l.prefix + "mlp.shared_expert.down_proj.weight", M, 2560, 640, Mpad, gate, moe, q8, true);
+                dispatch1D(e, "pf_pc_expert_down_par", (80u*2560u)/4u, 128, {wDn, scDn, uniqIds, uniqMask, uniqSlots, uniqProbs, moeMidI8, moeMidMeta, downPart});
+                barrier(e);
+                dispatch1D(e, "pf_expert_down_reduce", (M*2560u+255u)/256u, 256, {downPart, uniqMask, numUniq, sharedGate, moe, h, inj}, &M, 4);
+                barrier(e);
+            } else {
+                // aI8 & aMeta STILL hold RHT-64-quantized x! Gather directly into moeAI8/moeAMeta!
+                unsigned maxT = std::min(840u, 512u + (M * 10u + 63u) / 64u);
+                uint32_t mt[2] = {M, maxT};
+                dispatch1D(e, "pf_moe_tile_plan64", 1, 256, {ids, probs, tileExp, tileBase, bktTok, bktProb, slotToRow, tileMeta}, mt, 8);
+                barrier(e);
+                unsigned maxRows = maxT * 64u;
+                dispatch1D(e, "pf_moe_gather_pc", maxRows, 256, {aI8, aMeta, bktTok, tileMeta, moeAI8, moeAMeta});
+                barrier(e);
+                prepAct(e, gate, M, 640, Mpad, q8, false);
+                gemm(e, l.prefix + "mlp.shared_expert.down_proj.weight", M, 2560, 640, Mpad, gate, moe, q8);
+                [e setComputePipelineState:gpu.pipelines.at("pf_expert_up_pc_nax")];
+                [e setBuffer:moeAI8 offset:0 atIndex:0]; [e setBuffer:moeAMeta offset:0 atIndex:1];
+                [e setBuffer:wUp.buf offset:wUp.off atIndex:2]; [e setBuffer:scUp.buf offset:scUp.off atIndex:3];
+                [e setBuffer:tileExp offset:0 atIndex:4]; [e setBuffer:tileBase offset:0 atIndex:5];
+                [e setBuffer:moeGateUp offset:0 atIndex:6];
+                [e dispatchThreadgroups:MTLSizeMake(10, maxT, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                barrier(e);
+                dispatch1D(e, "pf_moe_swiglu_rht64_pc", maxRows, 256, {moeGateUp, bktTok, tileMeta, moeMidI8, moeMidMeta});
+                barrier(e);
+                [e setComputePipelineState:gpu.pipelines.at("pf_expert_down_pc_nax")];
+                [e setBuffer:moeMidI8 offset:0 atIndex:0]; [e setBuffer:moeMidMeta offset:0 atIndex:1];
+                [e setBuffer:wDn.buf offset:wDn.off atIndex:2]; [e setBuffer:scDn.buf offset:scDn.off atIndex:3];
+                [e setBuffer:tileExp offset:0 atIndex:4]; [e setBuffer:tileBase offset:0 atIndex:5];
+                [e setBuffer:bktProb offset:0 atIndex:6]; [e setBuffer:slotOut offset:0 atIndex:7];
+                [e dispatchThreadgroups:MTLSizeMake(20, maxT, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                barrier(e);
+                dispatch1D(e, "pf_moe_scatter_inject", (M*2560u+255u)/256u, 256, {slotOut, slotToRow, sharedGate, moe, h, inj}, &M, 4);
+                barrier(e);
+            }
+            return;
+        }
+        prepAct(e, gate, M, 640, Mpad, q8, q8==0);
         Ref wUp = weights.refs.at(ep + "gate_up_proj");
         Ref sbUp = weights.refs.at(ep + "gate_up_proj.__sb");
         Ref wDn = weights.refs.at(ep + "down_proj");

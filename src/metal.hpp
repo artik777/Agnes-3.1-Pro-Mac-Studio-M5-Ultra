@@ -379,6 +379,51 @@ struct Weights {
         refs.emplace(name, r);
         return r;
     }
+    // Repack Q8 expert G64 (w + sb) IN-PLACE into RHT-64 Per-Channel signed int8 + float scale[512*rows] (saves 8.8 GiB!).
+    std::pair<Ref, Ref> getExpertPC(const std::string &prefix, unsigned rows, unsigned width, bool fp16) {
+        std::string key = prefix + ".__pc";
+        if (auto it = q8Refs.find(key); it != q8Refs.end()) return it->second;
+        Ref w = getExpertW(prefix, @[@512, @(rows), @(width / 4u)], 8u);
+        NSArray *shape = @[@512, @(rows), @(width / 64u)];
+        NSString *dtype = fp16 ? @"F16" : @"BF16";
+        auto ss = locate(prefix + ".scales", shape, dtype);
+        auto sb = locate(prefix + ".biases", shape, dtype);
+        size_t need = ss.length * 4u; // staging: ss + sb + temp interleaved sb (freed after load!)
+        if (!stageBuf || stageBuf.length < need) {
+            stageBuf = [gpu.device newBufferWithLength:need options:MTLResourceStorageModeShared];
+            require(stageBuf != nil, "Cannot allocate expert PC staging buffer");
+        }
+        auto *stg = static_cast<uint8_t *>(stageBuf.contents);
+        readSpan(ss, stg);
+        readSpan(sb, stg + ss.length);
+        Ref outSc = allocSlab(size_t(512u) * rows * 4u);
+        @autoreleasepool {
+            auto cb = [gpu.queue commandBuffer];
+            auto e = [cb computeCommandEncoder];
+            uint32_t nm[2] = {uint32_t(ss.length / 2u), fp16 ? 2u : 1u};
+            [e setComputePipelineState:gpu.pipelines.at("interleave_sb")];
+            [e setBuffer:stageBuf offset:0 atIndex:0];
+            [e setBuffer:stageBuf offset:ss.length atIndex:1];
+            [e setBuffer:stageBuf offset:ss.length * 2u atIndex:2];
+            [e setBytes:nm length:8 atIndex:3];
+            [e dispatchThreadgroups:MTLSizeMake((nm[0] + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            uint32_t rg[2] = {512u * rows, width / 64u};
+            [e setComputePipelineState:gpu.pipelines.at(fp16 ? "repack_expert_rht64_pchalf" : "repack_expert_rht64_pcbfloat")];
+            [e setBuffer:w.buf offset:w.off atIndex:0];
+            [e setBuffer:stageBuf offset:ss.length * 2u atIndex:1];
+            [e setBuffer:outSc.buf offset:outSc.off atIndex:2];
+            [e setBytes:rg length:8 atIndex:3];
+            [e dispatchThreadgroups:MTLSizeMake(512u * rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [e endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            require(!cb.error, "GPU repack_expert_rht64_pc failed: " + prefix);
+        }
+        auto pair = std::make_pair(w, outSc);
+        q8Refs.emplace(key, pair);
+        return pair;
+    }
     // Interleave expert .scales and .biases into one coalesced 32-bit-per-group buffer on load.
     // For Q8 (centerMode 1=BF16, 2=F16), centers bias += 128*scale to match signed int8 weights!
     Ref getInterleavedSB(const std::string &prefix, NSArray *shape, NSString *dtype, unsigned centerMode=0) {
