@@ -27,6 +27,7 @@ struct PrefillEngine {
     Buffer tileExp, tileBase, bktTok, bktProb, slotToRow, tileMeta;
     Buffer moeAI8, moeAMeta, moeGateUp, moeMidI8, moeMidMeta, slotOut;
     Buffer qBf16, kBf16, vBf16;
+    Buffer wyG, wyQ, wyK, wyV, wyW, wyU, wyM, wyGamma, wyChunkDec;
 
     PrefillEngine(Metal &m, Weights &w)
         : gpu(m), weights(w),
@@ -57,7 +58,15 @@ struct PrefillEngine {
           slotOut([m.device newBufferWithLength:size_t(MaxPadRows)*2560u*2u options:MTLResourceStorageModeShared]),
           qBf16([m.device newBufferWithLength:24ul*2048ul*256ul*2ul options:MTLResourceStorageModeShared]),
           kBf16([m.device newBufferWithLength:2ul*2048ul*256ul*2ul options:MTLResourceStorageModeShared]),
-          vBf16([m.device newBufferWithLength:2ul*2048ul*256ul*2ul options:MTLResourceStorageModeShared]) {
+          vBf16([m.device newBufferWithLength:2ul*2048ul*256ul*2ul options:MTLResourceStorageModeShared]),
+          wyG(m.floats(MaxM*48)),
+          wyQ([m.device newBufferWithLength:16ul*MaxM*128*2 options:MTLResourceStorageModeShared]),
+          wyK([m.device newBufferWithLength:16ul*MaxM*128*2 options:MTLResourceStorageModeShared]),
+          wyV([m.device newBufferWithLength:48ul*MaxM*128*2 options:MTLResourceStorageModeShared]),
+          wyW([m.device newBufferWithLength:48ul*MaxM*128*2 options:MTLResourceStorageModeShared]),
+          wyU([m.device newBufferWithLength:48ul*MaxM*128*2 options:MTLResourceStorageModeShared]),
+          wyM([m.device newBufferWithLength:48ul*(MaxM/64)*64*64*2 options:MTLResourceStorageModeShared]),
+          wyGamma(m.floats(48ul*MaxM)), wyChunkDec(m.floats(48ul*(MaxM/64))) {
         require(aBf16 != nil && moeAI8 != nil && moeGateUp != nil && moeMidI8 != nil && slotOut != nil,
                 "Prefill workspace allocation failed");
         gpu.loadLibrary(@"shaders/prefill_engine.metal");
@@ -203,21 +212,23 @@ struct PrefillEngine {
           threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     }
 
-    void hyper(Encoder e, const DecoderLayer &l, const std::string &p, unsigned M, unsigned Mpad) {
+    void hyper(Encoder e, const DecoderLayer &l, const std::string &p, unsigned M, unsigned Mpad,
+               bool writeBf16=false) {
         int q8 = (l.q8Mode == 1 || l.q8Mode == 3) ? l.q8Mode : 0;
         Ref nw = weights.refs.at(l.prefix + p + "hc_norm.weight");
         if (q8 == 3) {
             uint32_t mp[2] = {M, Mpad};
-            dispatch1D(e, "pf_hc_norm_rht64", Mpad, 256, {h, nw, norm, aI8, aMeta}, mp, 8);
+            Ref wi = weights.refs.at(l.prefix + p + "block_inject_weight.weight");
+            dispatch1D(e, "pf_hc_norm_inj_rht64", Mpad, 256, {h, nw, wi, norm, inj, aI8, aMeta}, mp, 8);
             barrier(e);
-            dispatch1D(e, "pf_hc_inject4", M, 256, {weights.refs.at(l.prefix + p + "block_inject_weight.weight"), norm, inj}, &M, 4);
             gemm(e, l.prefix + p + "input_mix_weight_down.weight", M, 320, 10240, Mpad, norm, low, q8, true);
             barrier(e);
             dispatch1D(e, "pf_hc_act_rht64", Mpad, 160, {low, aI8, aMeta}, mp, 8);
             barrier(e);
             gemm(e, l.prefix + p + "input_mix_weight_up.weight", M, 10240, 320, Mpad, low, mix, q8);
             barrier(e);
-            dispatch1D(e, "pf_hc_mix", (M*2560u+255u)/256u, 256, {norm, mix, x}, &M, 4);
+            uint32_t mpf[3] = {M, Mpad, writeBf16 ? 1u : 0u};
+            dispatch1D(e, "pf_hc_mix_rht64", Mpad, 256, {norm, mix, x, aBf16, aI8, aMeta}, mpf, 12);
             barrier(e);
             return;
         }
@@ -274,9 +285,9 @@ struct PrefillEngine {
             }
         }
         if (l.index == 1) lexical(e, l, pos0, M, Mpad, vs);
-        hyper(e, l, "attn_hyper_connection.", M, Mpad);
         int q8 = l.q8Mode;
-        prepAct(e, x, M, 2560, Mpad, q8, l.global || q8==0);
+        hyper(e, l, "attn_hyper_connection.", M, Mpad, l.global);
+        if (q8 != 3) prepAct(e, x, M, 2560, Mpad, q8, l.global || q8==0);
         if (l.global) {
             int q8kv = (l.q8Mode == 1 || l.q8Mode == 3) ? l.q8Mode : 0;
             Buffer iqkOut = (vs ? vs->global[globalIdx].idxQk : idxQk);
@@ -322,19 +333,39 @@ struct PrefillEngine {
             Ref alog = weights.refs.at(p + "A_log");
             Ref bias = weights.refs.at(p + "dt_bias");
             Ref gain = weights.refs.at(p + "norm.weight");
-            dispatch1D(e, "pf_conv", (10240u+255u)/256u, 256, {qkvOut, qkv, l.history, taps}, &M, 4);
-            barrier(e);
-            if (vs) {
-                // Keep vs->delta[deltaIdx].a/b untouched for rollback! Copy into a/b scratch via pf_delta_prep?
-                // Wait: pf_delta_prep modifies aOut/bOut in-place, so copy aOut->a, bOut->b only when vs!=nullptr,
-                // OR pass separate decay/beta! Easiest: a and b are already unused when vs!=nullptr!
-                // Wait: pf_delta_prep reads aOut/bOut -> let's just copy vs->a/b? No, in rollback we call pf_delta_prep on vs->a/b ONCE,
-                // wait: rollback only runs ONCE if accepted < M, so if pf_delta_prep writes a/b (scratch) from aOut/bOut, vs->a/b stay untouched!
+            if (M >= 64u && !vs && !getenv("AGNES_NO_WY")) {
+                unsigned nChunks = (M + 63u) >> 6, Mpad64 = nChunks << 6;
+                uint32_t mp[2] = {M, Mpad64};
+                dispatch1D(e, "pf_conv_wy_norm", (Mpad64*80u+7u)/8u, 256,
+                           {qkvOut, l.history, taps, aOut, bOut, alog, bias, wyQ, wyK, wyV, wyG}, mp, 8);
+                barrier(e);
+                // Save conv history in parallel with wy_prep (zero extra barrier!)
+                dispatch1D(e, "pf_conv_save_hist", (10240u+255u)/256u, 256, {qkvOut, l.history}, &M, 4);
+                [e setComputePipelineState:gpu.pipelines.at("pf_delta_wy_prep")];
+                [e setBuffer:wyQ offset:0 atIndex:0]; [e setBuffer:wyK offset:0 atIndex:1];
+                [e setBuffer:wyV offset:0 atIndex:2]; [e setBuffer:wyG offset:0 atIndex:3];
+                [e setBuffer:bOut offset:0 atIndex:4]; [e setBuffer:wyW offset:0 atIndex:5];
+                [e setBuffer:wyU offset:0 atIndex:6]; [e setBuffer:wyM offset:0 atIndex:7];
+                [e setBuffer:wyGamma offset:0 atIndex:8]; [e setBuffer:wyChunkDec offset:0 atIndex:9];
+                [e setBytes:mp length:8 atIndex:10];
+                [e dispatchThreadgroups:MTLSizeMake(nChunks, 48u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                barrier(e);
+                [e setComputePipelineState:gpu.pipelines.at("pf_delta_wy_recur")];
+                [e setBuffer:wyQ offset:0 atIndex:0]; [e setBuffer:wyK offset:0 atIndex:1];
+                [e setBuffer:wyW offset:0 atIndex:2]; [e setBuffer:wyU offset:0 atIndex:3];
+                [e setBuffer:wyM offset:0 atIndex:4]; [e setBuffer:wyGamma offset:0 atIndex:5];
+                [e setBuffer:wyChunkDec offset:0 atIndex:6]; [e setBuffer:l.state offset:0 atIndex:7];
+                [e setBuffer:recurrent offset:0 atIndex:8]; [e setBytes:mp length:8 atIndex:9];
+                [e dispatchThreadgroups:MTLSizeMake(8u, 48u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                barrier(e);
+            } else {
+                dispatch1D(e, "pf_conv", (10240u+255u)/256u, 256, {qkvOut, qkv, l.history, taps}, &M, 4);
+                barrier(e);
+                dispatch1D(e, "pf_delta_prep", (M*32u+7u)/8u, 256, {qkv, aOut, bOut, alog, bias}, &M, 4);
+                barrier(e);
+                dispatch1D(e, "pf_delta", 1536u/8u, 256, {qkv, aOut, bOut, l.state, recurrent}, &M, 4);
+                barrier(e);
             }
-            dispatch1D(e, "pf_delta_prep", (M*32u+7u)/8u, 256, {qkv, aOut, bOut, alog, bias}, &M, 4);
-            barrier(e);
-            dispatch1D(e, "pf_delta", 1536u/8u, 256, {qkv, aOut, bOut, l.state, recurrent}, &M, 4);
-            barrier(e);
             dispatch1D(e, "pf_gated_norm", (M*48u+7u)/8u, 256, {recurrent, z, gain}, &M, 4);
             barrier(e);
             prepAct(e, recurrent, M, 6144, Mpad, q8, q8==0);
@@ -344,8 +375,8 @@ struct PrefillEngine {
         dispatch1D(e, "pf_inject", (M*10240u+255u)/256u, 256, {h, attn, inj}, &M, 4);
         barrier(e);
 
-        hyper(e, l, "mlp_hyper_connection.", M, Mpad);
-        prepAct(e, x, M, 2560, Mpad, q8, true);
+        hyper(e, l, "mlp_hyper_connection.", M, Mpad, true);
+        if (q8 != 3) prepAct(e, x, M, 2560, Mpad, q8, true);
         gemm(e, l.prefix + "mlp.gate.weight", M, 512, 2560, Mpad, x, logits, 0);
         gemm(e, l.prefix + "mlp.shared_expert_gate.weight", M, 1, 2560, Mpad, x, sharedGate, 0);
         gemm(e, l.prefix + "mlp.shared_expert.gate_proj.weight", M, 640, 2560, Mpad, x, gate, q8);

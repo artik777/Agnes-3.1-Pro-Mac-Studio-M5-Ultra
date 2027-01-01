@@ -340,7 +340,23 @@ int main(int argc,char **argv) {
                     else{ auto p=l->prefix+"linear_attn."; pf.gemm(e,p+"in_proj_qkv.weight",M,10240,2560,Mpad,pf.x,pf.qkv,q8); pf.gemm(e,p+"in_proj_z.weight",M,6144,2560,Mpad,pf.x,pf.z,q8); pf.barrier(e); pf.prepAct(e,pf.recurrent,M,6144,Mpad,q8,q8==0); pf.gemm(e,p+"out_proj.weight",M,2560,6144,Mpad,pf.recurrent,pf.attn,q8); }
                     pf.barrier(e);
                 }});
-                double t_dl = run([&](Encoder e){ for(auto &l:d.layers) if(!l->global){ auto p=l->prefix+"linear_attn."; pf.dispatch1D(e,"pf_conv",(10240u+255u)/256u,256,{pf.qkv,pf.qkv,l->history,d.weights.refs.at(p+"conv1d.weight")},&M,4); pf.barrier(e); pf.dispatch1D(e,"pf_delta_prep",(M*32u+7u)/8u,256,{pf.qkv,pf.a,pf.b,d.weights.refs.at(p+"A_log"),d.weights.refs.at(p+"dt_bias")},&M,4); pf.barrier(e); pf.dispatch1D(e,"pf_delta",1536u/8u,256,{pf.qkv,pf.a,pf.b,l->state,pf.recurrent},&M,4); pf.barrier(e); }});
+                double t_wyn = run([&](Encoder e){ for(auto &l:d.layers) if(!l->global){ auto p=l->prefix+"linear_attn."; unsigned nChunks=(M+63u)>>6, Mpad64=nChunks<<6; uint32_t mp[2]={M,Mpad64}; pf.dispatch1D(e,"pf_conv_wy_norm",(Mpad64*80u+7u)/8u,256,{pf.qkv,l->history,d.weights.refs.at(p+"conv1d.weight"),pf.a,pf.b,d.weights.refs.at(p+"A_log"),d.weights.refs.at(p+"dt_bias"),pf.wyQ,pf.wyK,pf.wyV,pf.wyG},mp,8); pf.barrier(e); }});
+                double t_wyp = run([&](Encoder e){ for(auto &l:d.layers) if(!l->global){ unsigned nChunks=(M+63u)>>6, Mpad64=nChunks<<6; uint32_t mp[2]={M,Mpad64};
+                    pf.dispatch1D(e,"pf_conv_save_hist",(10240u+255u)/256u,256,{pf.qkv,l->history},&M,4);
+                    [e setComputePipelineState:d.gpu.pipelines.at("pf_delta_wy_prep")];
+                    [e setBuffer:pf.wyQ offset:0 atIndex:0]; [e setBuffer:pf.wyK offset:0 atIndex:1]; [e setBuffer:pf.wyV offset:0 atIndex:2]; [e setBuffer:pf.wyG offset:0 atIndex:3];
+                    [e setBuffer:pf.b offset:0 atIndex:4]; [e setBuffer:pf.wyW offset:0 atIndex:5]; [e setBuffer:pf.wyU offset:0 atIndex:6]; [e setBuffer:pf.wyM offset:0 atIndex:7];
+                    [e setBuffer:pf.wyGamma offset:0 atIndex:8]; [e setBuffer:pf.wyChunkDec offset:0 atIndex:9]; [e setBytes:mp length:8 atIndex:10];
+                    [e dispatchThreadgroups:MTLSizeMake(nChunks,48u,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)]; pf.barrier(e); }});
+                double t_wyr = run([&](Encoder e){ for(auto &l:d.layers) if(!l->global){ unsigned nChunks=(M+63u)>>6, Mpad64=nChunks<<6; uint32_t mp[2]={M,Mpad64};
+                    [e setComputePipelineState:d.gpu.pipelines.at("pf_delta_wy_recur")];
+                    [e setBuffer:pf.wyQ offset:0 atIndex:0]; [e setBuffer:pf.wyK offset:0 atIndex:1]; [e setBuffer:pf.wyW offset:0 atIndex:2]; [e setBuffer:pf.wyU offset:0 atIndex:3];
+                    [e setBuffer:pf.wyM offset:0 atIndex:4]; [e setBuffer:pf.wyGamma offset:0 atIndex:5]; [e setBuffer:pf.wyChunkDec offset:0 atIndex:6]; [e setBuffer:l->state offset:0 atIndex:7];
+                    [e setBuffer:pf.recurrent offset:0 atIndex:8]; [e setBytes:mp length:8 atIndex:9];
+                    [e dispatchThreadgroups:MTLSizeMake(8u,48u,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)]; pf.barrier(e); }});
+                double t_dl = t_wyn + t_wyp + t_wyr;
+                std::cout<<"  [delta breakdown 56L] conv+norm="<<t_wyn*56.0/depth/1e3
+                         <<"ms  wy_prep="<<t_wyp*56.0/depth/1e3<<"ms  wy_recur="<<t_wyr*56.0/depth/1e3<<"ms\n";
                 double t_ga = run([&](Encoder e){ uint32_t pm[2]={0,M}; for(auto &l:d.layers) if(l->global){
                     [e setComputePipelineState:d.gpu.pipelines.at("pf_global_attn_nax")];
                     [e setBuffer:pf.qg offset:0 atIndex:0]; [e setBuffer:pf.qBf16 offset:0 atIndex:1];

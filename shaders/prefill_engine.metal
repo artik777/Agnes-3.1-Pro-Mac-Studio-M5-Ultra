@@ -89,8 +89,148 @@ inline float2 rht64_simd(float2 v, uint lane) {
     return v * 0.125f;
 }
 
-// Fused pf_hc_norm + RHT-64 per-token int8 quantization (saves 112 barriers + 14 GB norm reads!).
-// Grid: M TGs x 256 threads (1 TG per token m; processes all 4 streams [10240] in one pass).
+// Fused pf_hc_norm + block_inject4 + 1-pass register-resident RHT-64 per-token int8 quantization!
+// Eliminates 2x norm re-reads + separate pf_hc_inject4 dispatch (-27 GB DRAM traffic across 112 calls!).
+// Grid: M_pad TGs x 256 threads (8 SIMD groups; each SG owns 5 groups of 64 per stream = 20 float2 regs).
+[[kernel, max_total_threads_per_threadgroup(256)]]
+void pf_hc_norm_inj_rht64(device const float *h, device const bfloat *w, device const bfloat *wInj,
+                          device float *normOut, device float *injOut,
+                          device char2 *dst_q, device float *dst_sc,
+                          constant uint2 &mp, // {M, M_pad}
+                          uint m [[threadgroup_position_in_grid]],
+                          uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float sg_s[8];
+    threadgroup float4 sg_inj[8];
+    if (m >= mp.y) return;
+    ulong row2 = ulong(m) * 5120u;
+    if (m >= mp.x) {
+        if (!sg && !lane) dst_sc[m] = 0.f;
+        for (uint g = sg; g < 160u; g += 8u) dst_q[row2 + ulong(g) * 32u + lane] = char2(0);
+        return;
+    }
+    device const bfloat2 *wi0 = (device const bfloat2 *)wInj;
+    device const bfloat2 *wi1 = (device const bfloat2 *)(wInj + 10240u);
+    device const bfloat2 *wi2 = (device const bfloat2 *)(wInj + 20480u);
+    device const bfloat2 *wi3 = (device const bfloat2 *)(wInj + 30720u);
+    float4 injAcc = 0.f;
+    float am = 0.f;
+    float2 rv[20];
+    #pragma clang loop unroll(full)
+    for (uint s = 0u; s < 4u; ++s) {
+        device const float2 *h2 = (device const float2 *)(h + (ulong(m) * 4u + s) * 2560u);
+        device const bfloat2 *w2 = (device const bfloat2 *)(w + s * 2560u);
+        device float2 *o2 = (device float2 *)(normOut + (ulong(m) * 4u + s) * 2560u);
+        float2 hv[5];
+        float ss = 0.f;
+        #pragma clang loop unroll(full)
+        for (uint k = 0u; k < 5u; ++k) {
+            uint idx2 = (sg + k * 8u) * 32u + lane;
+            float2 v = h2[idx2];
+            hv[k] = v;
+            ss += dot(v, v);
+        }
+        ss = simd_sum(ss);
+        if (!lane) sg_s[sg] = ss;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float inv = rsqrt(simd_sum(lane < 8u ? sg_s[lane] : 0.f) / 2560.f + 1e-6f);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        ulong sOff2 = ulong(s) * 1280u;
+        #pragma clang loop unroll(full)
+        for (uint k = 0u; k < 5u; ++k) {
+            uint idx2 = (sg + k * 8u) * 32u + lane;
+            float2 nv = hv[k] * inv * (1.f + float2(w2[idx2]));
+            o2[idx2] = nv;
+            ulong gIdx2 = sOff2 + idx2;
+            injAcc.x += dot(nv, float2(wi0[gIdx2]));
+            injAcc.y += dot(nv, float2(wi1[gIdx2]));
+            injAcc.z += dot(nv, float2(wi2[gIdx2]));
+            injAcc.w += dot(nv, float2(wi3[gIdx2]));
+            float2 r = rht64_simd(nv, lane);
+            rv[s * 5u + k] = r;
+            am = max(am, max(abs(r.x), abs(r.y)));
+        }
+    }
+    injAcc = float4(simd_sum(injAcc.x), simd_sum(injAcc.y), simd_sum(injAcc.z), simd_sum(injAcc.w));
+    am = simd_max(am);
+    if (!lane) { sg_inj[sg] = injAcc; sg_s[sg] = am; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!sg) {
+        float4 t = lane < 8u ? sg_inj[lane] : float4(0.f);
+        float4 tot = float4(simd_sum(t.x), simd_sum(t.y), simd_sum(t.z), simd_sum(t.w));
+        if (!lane) ((device float4 *)injOut)[m] = tot;
+    }
+    float rmax = simd_max(lane < 8u ? sg_s[lane] : 0.f);
+    float sc = max(rmax * (1.f / 127.f), 1e-20f);
+    float inv = rmax > 0.f ? 127.f / rmax : 0.f;
+    if (!sg && !lane) dst_sc[m] = sc;
+    #pragma clang loop unroll(full)
+    for (uint s = 0u; s < 4u; ++s) {
+        ulong sOff2 = row2 + ulong(s) * 1280u;
+        #pragma clang loop unroll(full)
+        for (uint k = 0u; k < 5u; ++k) {
+            uint idx2 = (sg + k * 8u) * 32u + lane;
+            dst_q[sOff2 + idx2] = char2(clamp(rint(rv[s * 5u + k] * inv), -127.f, 127.f));
+        }
+    }
+}
+
+// Fused pf_hc_mix + 1-pass register-resident RHT-64 per-token int8 quantization (+ optional bfloat mirror)!
+// Eliminates 112 pf_rht64_act_f32 dispatches + 70 pf_f32_to_bf16 dispatches + 112 barriers!
+[[kernel, max_total_threads_per_threadgroup(256)]]
+void pf_hc_mix_rht64(device const float2 *norm, device const float2 *gate,
+                     device float2 *xOut, device bfloat2 *xBfOut,
+                     device char2 *dst_q, device float *dst_sc,
+                     constant uint3 &mpf, // {M, M_pad, writeBf16}
+                     uint m [[threadgroup_position_in_grid]],
+                     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float sg_am[8];
+    if (m >= mpf.y) return;
+    ulong row2 = ulong(m) * 1280u;
+    if (m >= mpf.x) {
+        if (!sg && !lane) dst_sc[m] = 0.f;
+        #pragma clang loop unroll(full)
+        for (uint k = 0u; k < 5u; ++k) {
+            uint idx2 = (sg + k * 8u) * 32u + lane;
+            dst_q[row2 + idx2] = char2(0);
+            if (mpf.z) xBfOut[row2 + idx2] = bfloat2(bfloat(0.f));
+        }
+        return;
+    }
+    ulong base2 = ulong(m) * 5120u;
+    float2 rv[5];
+    float am = 0.f;
+    #pragma clang loop unroll(full)
+    for (uint k = 0u; k < 5u; ++k) {
+        uint idx2 = (sg + k * 8u) * 32u + lane;
+        float2 s = 0.f;
+        #pragma clang loop unroll(full)
+        for (uint st = 0u; st < 4u; ++st) {
+            ulong o = base2 + ulong(st) * 1280u + idx2;
+            float2 g = gate[o];
+            s += norm[o] * float2(logistic(g.x), logistic(g.y));
+        }
+        float2 xv = 0.25f * s;
+        xOut[row2 + idx2] = xv;
+        if (mpf.z) xBfOut[row2 + idx2] = bfloat2(xv);
+        float2 r = rht64_simd(xv, lane);
+        rv[k] = r;
+        am = max(am, max(abs(r.x), abs(r.y)));
+    }
+    am = simd_max(am);
+    if (!lane) sg_am[sg] = am;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float rmax = simd_max(lane < 8u ? sg_am[lane] : 0.f);
+    float sc = max(rmax * (1.f / 127.f), 1e-20f);
+    float inv = rmax > 0.f ? 127.f / rmax : 0.f;
+    if (!sg && !lane) dst_sc[m] = sc;
+    #pragma clang loop unroll(full)
+    for (uint k = 0u; k < 5u; ++k) {
+        uint idx2 = (sg + k * 8u) * 32u + lane;
+        dst_q[row2 + idx2] = char2(clamp(rint(rv[k] * inv), -127.f, 127.f));
+    }
+}
+
+// Fused pf_hc_norm + RHT-64 per-token int8 quantization (legacy helper kept for compatibility).
 [[kernel, max_total_threads_per_threadgroup(256)]]
 void pf_hc_norm_rht64(device const float *h, device const bfloat *w,
                       device float *normOut, device char2 *dst_q, device float *dst_sc,
@@ -168,7 +308,7 @@ void pf_hc_act_rht64(device const float2 *low, device char2 *dst_q, device float
     dst_q[row2 + ulong(sg) * 32u + lane] = char2(clamp(rint(v * inv), -127.f, 127.f));
 }
 
-// Batched RHT-64 + per-token symmetric int8 quantization (1 TG x 256 threads per row m in 0..M_pad-1).
+// Batched RHT-64 + per-token symmetric int8 quantization (1-pass register-resident for K<=6144!).
 [[kernel, max_total_threads_per_threadgroup(256)]]
 void pf_rht64_act_f32(device const float2 *src, device char2 *dst_q, device float *dst_sc,
                       constant uint3 &mkp, uint m [[threadgroup_position_in_grid]],
@@ -180,6 +320,28 @@ void pf_rht64_act_f32(device const float2 *src, device char2 *dst_q, device floa
     if (m >= M) {
         if (!sg && !lane) dst_sc[m] = 0.f;
         for (uint g = sg; g < G; g += 8u) dst_q[row2 + ulong(g) * 32u + lane] = char2(0);
+        return;
+    }
+    if (G <= 96u) {
+        float2 rv[12];
+        float am = 0.f;
+        uint cnt = 0u;
+        for (uint g = sg; g < G; g += 8u) {
+            float2 v = rht64_simd(src[row2 + ulong(g) * 32u + lane], lane);
+            rv[cnt++] = v;
+            am = max(am, max(abs(v.x), abs(v.y)));
+        }
+        am = simd_max(am);
+        if (!lane) sg_am[sg] = am;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float rmax = simd_max(lane < 8u ? sg_am[lane] : 0.f);
+        float sc = max(rmax * (1.f / 127.f), 1e-20f);
+        float inv = rmax > 0.f ? 127.f / rmax : 0.f;
+        if (!sg && !lane) dst_sc[m] = sc;
+        cnt = 0u;
+        for (uint g = sg; g < G; g += 8u) {
+            dst_q[row2 + ulong(g) * 32u + lane] = char2(clamp(rint(rv[cnt++] * inv), -127.f, 127.f));
+        }
         return;
     }
     float am = 0.f;
@@ -1787,6 +1949,378 @@ void pf_delta(device const float *qkv, device const float *decayBuf, device cons
     st[ulong(r0 + 1u) * 32u + lane] = s1;
     st[ulong(r0 + 2u) * 32u + lane] = s2;
     st[ulong(r0 + 3u) * 32u + lane] = s3;
+}
+
+// === CHUNKED WY-REPRESENTATION GATED DELTANET (C=64, Fused Parallel Conv1d + 113-TFLOPS Half-NAX + FP32 State!) ===
+// Step 1a: Fused parallel 4-tap causal conv1d + SiLU + Q/K L2-norm + head-major half Q/K/V + log-decay/beta!
+// Eliminates serial 2048-step pf_conv (26.3 ms) + 80 MB qkv writeback! Grid: (Mpad64*80+7)/8 TGs x 256.
+[[kernel, max_total_threads_per_threadgroup(256)]]
+void pf_conv_wy_norm(device const float *qkv, device const float *history, device const bfloat *cw,
+                     device const float *a, device float *b,
+                     device const bfloat *alog, device const bfloat *bias,
+                     device half *wyQ, device half *wyK, device half *wyV, device float *wyG,
+                     constant uint2 &mp, ROW) { // {M, Mpad64}
+    uint M = mp.x, Mpad = mp.y;
+    if (row >= Mpad * 80u) return;
+    uint t = row / 80u, sub = row % 80u;
+    if (t >= M) {
+        if (sub < 16u) ((device half4 *)(wyQ + (ulong(sub) * Mpad + t) * 128u))[lane] = half4(0.h);
+        else if (sub < 32u) ((device half4 *)(wyK + (ulong(sub - 16u) * Mpad + t) * 128u))[lane] = half4(0.h);
+        else ((device half4 *)(wyV + (ulong(sub - 32u) * Mpad + t) * 128u))[lane] = half4(0.h);
+        if (sub == 0u) {
+            for (uint h = lane; h < 48u; h += 32u) { wyG[t * 48u + h] = 0.f; b[t * 48u + h] = 0.f; }
+        }
+        return;
+    }
+    uint ch0 = sub * 128u + lane * 4u;
+    float4 t0, t1, t2, t3;
+    if (t >= 3u) {
+        t0 = ((device const float4 *)(qkv + ulong(t - 3u) * 10240u + ch0))[0];
+        t1 = ((device const float4 *)(qkv + ulong(t - 2u) * 10240u + ch0))[0];
+        t2 = ((device const float4 *)(qkv + ulong(t - 1u) * 10240u + ch0))[0];
+        t3 = ((device const float4 *)(qkv + ulong(t)      * 10240u + ch0))[0];
+    } else {
+        #pragma clang loop unroll(full)
+        for (uint j = 0u; j < 4u; ++j) {
+            uint c = ch0 + j;
+            t0[j] = history[c * 3u + t];
+            t1[j] = (t < 2u) ? history[c * 3u + t + 1u] : qkv[c];
+            t2[j] = (t == 0u) ? history[c * 3u + 2u] : qkv[ulong(t - 1u) * 10240u + c];
+            t3[j] = qkv[ulong(t) * 10240u + c];
+        }
+    }
+    device const bfloat4 *w4 = (device const bfloat4 *)(cw + ch0 * 4u);
+    float4 w0 = float4(w4[0]), w1 = float4(w4[1]), w2 = float4(w4[2]), w3 = float4(w4[3]);
+    float4 v;
+    v.x = silu(fma(t0.x, w0.x, fma(t1.x, w0.y, fma(t2.x, w0.z, t3.x * w0.w))));
+    v.y = silu(fma(t0.y, w1.x, fma(t1.y, w1.y, fma(t2.y, w1.z, t3.y * w1.w))));
+    v.z = silu(fma(t0.z, w2.x, fma(t1.z, w2.y, fma(t2.z, w2.z, t3.z * w2.w))));
+    v.w = silu(fma(t0.w, w3.x, fma(t1.w, w3.y, fma(t2.w, w3.z, t3.w * w3.w))));
+    if (sub < 32u) {
+        float inv = rsqrt(simd_sum(dot(v, v)) + 1e-6f);
+        if (sub < 16u) {
+            inv *= rsqrt(128.f);
+            ((device half4 *)(wyQ + (ulong(sub) * Mpad + t) * 128u))[lane] = half4(v * inv);
+        } else {
+            ((device half4 *)(wyK + (ulong(sub - 16u) * Mpad + t) * 128u))[lane] = half4(v * inv);
+        }
+        if (sub == 0u) {
+            for (uint h = lane; h < 48u; h += 32u) {
+                float tv = a[t * 48u + h] + float(bias[h]);
+                float sp = tv < -10.f ? exp(tv) : max(tv, 0.f) + log(1.f + exp(-abs(tv)));
+                wyG[t * 48u + h] = -exp(float(alog[h])) * sp;
+                b[t * 48u + h] = logistic(b[t * 48u + h]);
+            }
+        }
+    } else {
+        uint h = sub - 32u;
+        ((device half4 *)(wyV + (ulong(h) * Mpad + t) * 128u))[lane] = half4(v);
+    }
+}
+
+// Step 1b: Save last 3 pre-conv qkv rows into conv1d history (runs concurrently with pf_delta_wy_prep!).
+[[kernel, max_total_threads_per_threadgroup(256)]]
+void pf_conv_save_hist(device const float *qkv, device float *history, constant uint &M, IDX) {
+    if (i >= 10240u) return;
+    history[i * 3u + 0u] = qkv[ulong(M - 3u) * 10240u + i];
+    history[i * 3u + 1u] = qkv[ulong(M - 2u) * 10240u + i];
+    history[i * 3u + 2u] = qkv[ulong(M - 1u) * 10240u + i];
+}
+
+// Step 2: Per-chunk WY factorization (Grid: (nChunks, 48) TGs x 128 threads, 24.75 KB SRAM, 113-TFLOPS Half-NAX!).
+// Exact FP32 inversion T = (I + L)^{-1} in s_T, half NAX for KK^T, QK^T, wyU, wyW!
+[[kernel, max_total_threads_per_threadgroup(128)]]
+void pf_delta_wy_prep(device half *wyQ, device half *wyK, device half *wyV,
+                      device const float *wyG, device const float *betaBuf,
+                      device half *wyW, device half *wyU, device half *wyM,
+                      device float *wyGamma, device float *wyChunkDec,
+                      constant uint2 &mp, // {M, Mpad64}
+                      uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float s_T[64 * 64];  // 16 KB exact FP32
+    threadgroup half  s_Th[64 * 64]; //  8 KB half NAX operand
+    threadgroup float s_gam[64], s_bet[64], s_row[64];
+    uint M = mp.x, Mpad = mp.y, nChunks = Mpad >> 6;
+    uint c = tg.x, h = tg.y, qh = h / 3u;
+    uint t0 = c * 64u;
+    uint len = (t0 < M) ? min(64u, M - t0) : 0u;
+    if (!tid) {
+        float acc = 0.f;
+        for (uint i = 0u; i < 64u; ++i) {
+            if (i < len) {
+                acc += wyG[(t0 + i) * 48u + h];
+                s_gam[i] = acc;
+                s_bet[i] = betaBuf[(t0 + i) * 48u + h];
+            } else {
+                s_gam[i] = acc;
+                s_bet[i] = 0.f;
+            }
+            wyGamma[ulong(h) * Mpad + t0 + i] = s_gam[i];
+        }
+        wyChunkDec[h * nChunks + c] = exp(acc);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    using D = dextents<int32_t, 2>;
+    tensor<device half, D, tensor_inline> tK(wyK + (ulong(qh) * Mpad + t0) * 128u, D(128, 64));
+    tensor<device half, D, tensor_inline> tQ(wyQ + (ulong(qh) * Mpad + t0) * 128u, D(128, 64));
+    tensor<device half, D, tensor_inline> tV(wyV + (ulong(h)  * Mpad + t0) * 128u, D(128, 64));
+    auto tTh = tensor<threadgroup half, extents<int32_t, 64, 64>, tensor_inline>(s_Th, extents<int32_t, 64, 64>());
+
+    // 1. KK^T (half NAX -> float) -> strictly lower-triangular L in FP32 s_T
+    constexpr auto d64x64x128 = matmul2d_descriptor(64, 64, 128, false, true, false, matmul2d_descriptor::mode::multiply);
+    matmul2d<d64x64x128, execution_simdgroups<4>> opDot;
+    auto kk = opDot.get_destination_cooperative_tensor<decltype(tK), decltype(tK), float>();
+    opDot.run(tK, tK, kk);
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < kk.get_capacity(); ++i) if (kk.is_valid_element(i)) {
+        auto idx = kk.get_multidimensional_index(i);
+        uint r = idx[1], col = idx[0];
+        s_T[r * 64u + col] = (r < len && col < r) ? (s_bet[r] * exp(s_gam[r] - s_gam[col]) * kk[i]) : 0.f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 2. Exact FP32 64x64 unit lower-triangular inversion T = (I + L)^{-1} via 3-level block recursion!
+    //    Replaces 128 serial barriers with 7 parallel barriers (0 barriers for the four 16x16 diagonal blocks!).
+    //    Level 1: Each of the 4 SIMD groups inverts its 16x16 diagonal block D_sg in parallel.
+    {
+        uint sg = tid >> 5, lane = tid & 31u;
+        uint b0 = sg * 16u;
+        for (uint r = 1u; r < 16u; ++r) {
+            uint gr = b0 + r;
+            float lrc = (lane < r) ? s_T[gr * 64u + (b0 + lane)] : 0.f;
+            float acc = -lrc;
+            for (uint k = 1u; k < r; ++k) {
+                float lrk = simd_shuffle(lrc, k);
+                if (lane < k) acc = fma(-lrk, s_T[(b0 + k) * 64u + (b0 + lane)], acc);
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            if (lane < r) s_T[gr * 64u + (b0 + lane)] = acc;
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (lane < 16u) s_T[(b0 + lane) * 64u + (b0 + lane)] = ((b0 + lane) < len) ? 1.f : 0.f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    //    Level 2: Merge into two 32x32 inverses: T_10 = -D1^{-1} L_10 D0^{-1} and T_32 = -D3^{-1} L_32 D2^{-1}
+    {
+        uint halfId = tid >> 6, lt = tid & 63u; // 64 threads per 16x16 block = 4 entries/thread
+        uint rBase = halfId * 32u + 16u, cBase = halfId * 32u;
+        float tmp[4];
+        #pragma clang loop unroll(full)
+        for (uint u = 0u; u < 4u; ++u) {
+            uint idx = lt + u * 64u;
+            uint r = idx >> 4, col = idx & 15u;
+            float acc = 0.f;
+            for (uint k = col; k < 16u; ++k) acc = fma(s_T[(rBase + r) * 64u + (cBase + k)], s_T[(cBase + k) * 64u + (cBase + col)], acc);
+            tmp[u] = acc;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma clang loop unroll(full)
+        for (uint u = 0u; u < 4u; ++u) {
+            uint idx = lt + u * 64u;
+            s_T[(rBase + (idx >> 4)) * 64u + (cBase + (idx & 15u))] = tmp[u];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma clang loop unroll(full)
+        for (uint u = 0u; u < 4u; ++u) {
+            uint idx = lt + u * 64u;
+            uint r = idx >> 4, col = idx & 15u;
+            float acc = 0.f;
+            for (uint k = 0u; k <= r; ++k) acc = fma(s_T[(rBase + r) * 64u + (rBase + k)], s_T[(rBase + k) * 64u + (cBase + col)], acc);
+            tmp[u] = -acc;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma clang loop unroll(full)
+        for (uint u = 0u; u < 4u; ++u) {
+            uint idx = lt + u * 64u;
+            s_T[(rBase + (idx >> 4)) * 64u + (cBase + (idx & 15u))] = tmp[u];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    //    Level 3: Merge 32x32 bottom-left block: T_bot = -B^{-1} L_bot A^{-1} (1024 entries / 128 threads = 8/thread)
+    {
+        float tmp[8];
+        #pragma clang loop unroll(full)
+        for (uint u = 0u; u < 8u; ++u) {
+            uint idx = tid + u * 128u;
+            uint r = idx >> 5, col = idx & 31u;
+            float acc = 0.f;
+            for (uint k = col; k < 32u; ++k) acc = fma(s_T[(32u + r) * 64u + k], s_T[k * 64u + col], acc);
+            tmp[u] = acc;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma clang loop unroll(full)
+        for (uint u = 0u; u < 8u; ++u) {
+            uint idx = tid + u * 128u;
+            s_T[(32u + (idx >> 5)) * 64u + (idx & 31u)] = tmp[u];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma clang loop unroll(full)
+        for (uint u = 0u; u < 8u; ++u) {
+            uint idx = tid + u * 128u;
+            uint r = idx >> 5, col = idx & 31u;
+            float acc = 0.f;
+            for (uint k = 0u; k <= r; ++k) acc = fma(s_T[(32u + r) * 64u + (32u + k)], s_T[(32u + k) * 64u + col], acc);
+            tmp[u] = -acc;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma clang loop unroll(full)
+        for (uint u = 0u; u < 8u; ++u) {
+            uint idx = tid + u * 128u;
+            s_T[(32u + (idx >> 5)) * 64u + (idx & 31u)] = tmp[u];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 3. QK^T (half NAX -> float) -> causal intra-chunk attention matrix wyM[h, c, 64, 64] (half)
+    auto qk = opDot.get_destination_cooperative_tensor<decltype(tQ), decltype(tK), float>();
+    opDot.run(tQ, tK, qk);
+    device half *mDst = wyM + (ulong(h) * nChunks + c) * 4096u;
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < qk.get_capacity(); ++i) if (qk.is_valid_element(i)) {
+        auto idx = qk.get_multidimensional_index(i);
+        uint r = idx[1], col = idx[0];
+        mDst[r * 64u + col] = (r < len && col <= r) ? half(exp(s_gam[r] - s_gam[col]) * qk[i]) : half(0.h);
+    }
+
+    // 4. Scale columns of s_T by beta into s_Th -> wyU = (T * diag(beta)) @ V (half NAX -> half!)
+    for (uint e = tid; e < 4096u; e += 128u) {
+        float v = s_T[e] * s_bet[e & 63u];
+        s_T[e] = v;
+        s_Th[e] = half(v);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    constexpr auto d64x64x64 = matmul2d_descriptor(64, 64, 64, false, false, false, matmul2d_descriptor::mode::multiply);
+    matmul2d<d64x64x64, execution_simdgroups<4>> opMul;
+    device half *uDst = wyU + (ulong(h) * Mpad + t0) * 128u;
+    for (int d0 = 0; d0 < 128; d0 += 64) {
+        auto sV = tV.slice<64, 64>(d0, 0);
+        auto res = opMul.get_destination_cooperative_tensor<decltype(tTh), decltype(sV), float>();
+        opMul.run(tTh, sV, res);
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < res.get_capacity(); ++i) if (res.is_valid_element(i)) {
+            auto idx = res.get_multidimensional_index(i);
+            uDst[uint(idx[1]) * 128u + uint(d0 + idx[0])] = half(res[i]);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 5. Further scale columns by exp(gam) into s_Th -> wyW = (T * diag(beta * exp(gam))) @ K (half NAX!)
+    for (uint e = tid; e < 4096u; e += 128u) s_Th[e] = half(s_T[e] * exp(s_gam[e & 63u]));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    device half *wDst = wyW + (ulong(h) * Mpad + t0) * 128u;
+    for (int d0 = 0; d0 < 128; d0 += 64) {
+        auto sK = tK.slice<64, 64>(d0, 0);
+        auto res = opMul.get_destination_cooperative_tensor<decltype(tTh), decltype(sK), float>();
+        opMul.run(tTh, sK, res);
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < res.get_capacity(); ++i) if (res.is_valid_element(i)) {
+            auto idx = res.get_multidimensional_index(i);
+            wDst[uint(idx[1]) * 128u + uint(d0 + idx[0])] = half(res[i]);
+        }
+    }
+}
+
+// Step 3: Inter-chunk recurrence (Grid: (8, 48) = 384 TGs x 128 threads, ONLY 14.25 KB SRAM -> 2x occupancy!, 113-TFLOPS Half-NAX + FP32 State!).
+[[kernel, max_total_threads_per_threadgroup(128)]]
+void pf_delta_wy_recur(device half *wyQ, device half *wyK, device half *wyW, device half *wyU,
+                       device half *wyM, device const float *wyGamma, device const float *wyChunkDec,
+                       device float *state, device float *y, constant uint2 &mp,
+                       uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float s_H[128 * 16];  // 8 KB EXACT FP32 state accumulation!
+    threadgroup half  s_Hh[128 * 16]; // 4 KB half NAX mirror!
+    threadgroup half  s_U[64 * 16];   // 2 KB half NAX U!
+    threadgroup float s_gam[64];
+    uint M = mp.x, Mpad = mp.y, nChunks = Mpad >> 6;
+    uint v0 = tg.x * 16u, h = tg.y, qh = h / 3u;
+
+    for (uint e = tid; e < 2048u; e += 128u) {
+        uint k = e >> 4, dv = e & 15u;
+        float v = state[(ulong(h) * 128u + v0 + dv) * 128u + k];
+        s_H[e] = v;
+        s_Hh[e] = half(v);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    using D = dextents<int32_t, 2>;
+    auto tHh = tensor<threadgroup half, extents<int32_t, 16, 128>, tensor_inline>(s_Hh, extents<int32_t, 16, 128>());
+    auto tU  = tensor<threadgroup half, extents<int32_t, 16, 64>,  tensor_inline>(s_U,  extents<int32_t, 16, 64>());
+    constexpr auto d64x16x128 = matmul2d_descriptor(64, 16, 128, false, false, false, matmul2d_descriptor::mode::multiply);
+    constexpr auto d64x16x64  = matmul2d_descriptor(64, 16, 64,  false, false, false, matmul2d_descriptor::mode::multiply);
+    constexpr auto d128x16x64 = matmul2d_descriptor(128, 16, 64, true,  false, false, matmul2d_descriptor::mode::multiply);
+    matmul2d<d64x16x128, execution_simdgroups<4>> opXH;
+    matmul2d<d64x16x64,  execution_simdgroups<4>> opMU;
+    matmul2d<d128x16x64, execution_simdgroups<4>> opKU;
+
+    for (uint c = 0u; c < nChunks; ++c) {
+        uint t0 = c * 64u;
+        uint len = min(64u, M - t0);
+        if (tid < 64u) s_gam[tid] = wyGamma[ulong(h) * Mpad + t0 + tid];
+        float cDec = wyChunkDec[h * nChunks + c];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float gLast = s_gam[len - 1u];
+
+        tensor<device half, D, tensor_inline> tW(wyW + (ulong(h)  * Mpad + t0) * 128u, D(128, 64));
+        tensor<device half, D, tensor_inline> tQ(wyQ + (ulong(qh) * Mpad + t0) * 128u, D(128, 64));
+        tensor<device half, D, tensor_inline> tK(wyK + (ulong(qh) * Mpad + t0) * 128u, D(128, 64));
+        tensor<device half, D, tensor_inline> tM(wyM + (ulong(h)  * nChunks + c) * 4096u, D(64, 64));
+
+        // 1. s_U = half(wyU - wyW @ s_Hh)
+        auto wh = opXH.get_destination_cooperative_tensor<decltype(tW), decltype(tHh), float>();
+        opXH.run(tW, tHh, wh);
+        device const half *uSrc = wyU + (ulong(h) * Mpad + t0) * 128u;
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < wh.get_capacity(); ++i) if (wh.is_valid_element(i)) {
+            auto idx = wh.get_multidimensional_index(i);
+            uint r = idx[1], dv = idx[0];
+            s_U[r * 16u + dv] = (r < len) ? half(float(uSrc[r * 128u + v0 + dv]) - wh[i]) : half(0.h);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 2. Output O = diag(exp(gam)) * (wyQ @ s_Hh) + wyM @ s_U
+        auto qh_res = opXH.get_destination_cooperative_tensor<decltype(tQ), decltype(tHh), float>();
+        opXH.run(tQ, tHh, qh_res);
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < qh_res.get_capacity(); ++i) if (qh_res.is_valid_element(i)) {
+            auto idx = qh_res.get_multidimensional_index(i);
+            uint r = idx[1], dv = idx[0];
+            if (r < len) y[ulong(t0 + r) * 6144u + h * 128u + v0 + dv] = exp(s_gam[r]) * qh_res[i];
+        }
+        threadgroup_barrier(mem_flags::mem_device);
+        auto mu_res = opMU.get_destination_cooperative_tensor<decltype(tM), decltype(tU), float>();
+        opMU.run(tM, tU, mu_res);
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < mu_res.get_capacity(); ++i) if (mu_res.is_valid_element(i)) {
+            auto idx = mu_res.get_multidimensional_index(i);
+            uint r = idx[1], dv = idx[0];
+            if (r < len) y[ulong(t0 + r) * 6144u + h * 128u + v0 + dv] += mu_res[i];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 3. Scale s_U by exp(gLast - gam[r]) in-place, then FP32 s_H = cDec * s_H + wyK^T @ s_U
+        for (uint e = tid; e < 1024u; e += 128u) {
+            uint r = e >> 4;
+            s_U[e] = (r < len) ? half(float(s_U[e]) * exp(gLast - s_gam[r])) : half(0.h);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        auto ku = opKU.get_destination_cooperative_tensor<decltype(tK), decltype(tU), float>();
+        opKU.run(tK, tU, ku);
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < ku.get_capacity(); ++i) if (ku.is_valid_element(i)) {
+            auto idx = ku.get_multidimensional_index(i);
+            uint e = uint(idx[1]) * 16u + uint(idx[0]);
+            float nv = fma(cDec, s_H[e], ku[i]);
+            s_H[e] = nv;
+            s_Hh[e] = half(nv);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    for (uint e = tid; e < 2048u; e += 128u) {
+        uint k = e >> 4, dv = e & 15u;
+        state[(ulong(h) * 128u + v0 + dv) * 128u + k] = s_H[e];
+    }
 }
 
 [[kernel, max_total_threads_per_threadgroup(256)]]
