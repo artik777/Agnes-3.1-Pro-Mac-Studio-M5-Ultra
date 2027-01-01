@@ -44,7 +44,7 @@ struct PrefillEngine {
           logits(m.floats(MaxM*512)), ids(m.floats(MaxM*10)), probs(m.floats(MaxM*10)),
           gate(m.floats(MaxM*640)), up(m.floats(MaxM*640)), sharedGate(m.floats(MaxM)),
           mid(m.floats(16*6400)), moe(m.floats(MaxM*2560)), tokBuf(m.floats(MaxM)),
-          lmOut(m.floats(16*248320)), argmaxIds(m.floats(16)), skPart(m.floats(16*64*2560)),
+          lmOut(m.floats(32*248320)), argmaxIds(m.floats(32)), skPart(m.floats(16*64*2560)),
           downPart(m.floats(160*16*2560)),
           uniqIds(m.floats(160)), uniqMask(m.floats(160)), uniqSlots(m.floats(160*16)),
           uniqProbs(m.floats(160*16)), numUniq(m.floats(1)),
@@ -454,6 +454,11 @@ struct PrefillEngine {
         dispatch1D(e, "pf_route", M, 32, {logits, ids, probs}, &M, 4);
         dispatch1D(e, "pf_swiglu", (ngate+255u)/256u, 256, {gate, up}, &ngate, 4);
         barrier(e);
+        encodeMoE(e, l, M, Mpad, deferMoEInject);
+    }
+
+    void encodeMoE(Encoder e, const DecoderLayer &l, unsigned M, unsigned Mpad, bool deferMoEInject=false) {
+        int q8 = l.q8Mode;
         std::string ep = l.prefix + "mlp.experts.";
         if (q8 == 3 && (l.expBits[0] == 8u || l.expBits[0] == 16u) && (l.expBits[1] == 8u || l.expBits[1] == 16u)) {
             // Wave 9-11: 200 TOPS single-call dynamic_extent RHT-64 PC NAX MoE (M>16) + zero-spill grouped verify (M<=16)!

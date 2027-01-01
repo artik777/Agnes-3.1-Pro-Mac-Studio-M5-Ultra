@@ -1,6 +1,7 @@
 #include "layer.hpp"
 #include "ngram.hpp"
 #include "prefill.hpp"
+#include "batch.hpp"
 #include "dflash2.hpp"
 #include <algorithm>
 #include <charconv>
@@ -54,6 +55,7 @@ struct Decoder {
     Ref table;
     std::unique_ptr<NGram> ple;
     std::unique_ptr<PrefillEngine> prefiller;
+    std::unique_ptr<BatchDecoder> batcher;
     std::unique_ptr<DFlash2> drafter;
     std::vector<std::unique_ptr<DecoderLayer>> layers;
     bool useBatchPrefill = true;
@@ -84,6 +86,8 @@ struct Decoder {
         weights.releaseStaging();
         if (useBatchPrefill || (drafterPath && *drafterPath))
             prefiller = std::make_unique<PrefillEngine>(gpu, weights);
+        if (depth==56 && prefiller)
+            batcher = std::make_unique<BatchDecoder>(gpu, weights, *prefiller);
         if (depth==56 && drafterPath && *drafterPath)
             drafter = std::make_unique<DFlash2>(gpu, drafterPath, layers);
         // Slabs now hold the dense/expert weights. Retain only N-gram index entries.
@@ -221,6 +225,103 @@ struct Decoder {
                      <<"ms | c1_fallback="<<fallbackToks<<"\n";
         }
     }
+    struct BatchMetrics {
+        double prefillMs = 0.0;
+        double decodeMs = 0.0;
+        double aggTps = 0.0;
+        double slotTps = 0.0;
+        unsigned totalDecTokens = 0;
+        unsigned steps = 0;
+    };
+
+    // Multi-slot C=1..32 batched decode with dynamic compaction as slots hit EOS or limit.
+    std::vector<std::vector<unsigned>> generateBatch(const std::vector<std::vector<unsigned>> &prompts,
+                                                     const std::vector<unsigned> &limits,
+                                                     BatchMetrics *outMetrics = nullptr,
+                                                     bool ignoreEos = false) {
+        require(batcher != nullptr, "BatchDecoder unavailable");
+        unsigned C = unsigned(prompts.size());
+        require(C >= 1u && C <= BatchDecoder::MaxSlots && limits.size() == C, "Invalid batch size");
+        unsigned needCtx = 0u;
+        for (unsigned s = 0; s < C; ++s) {
+            require(!prompts[s].empty() && limits[s] > 0u, "Empty prompt or limit");
+            unsigned endPos = unsigned(prompts[s].size()) + limits[s];
+            require(endPos <= maxCtx + 1u, "Batch prompt+limit exceeds configured context");
+            needCtx = std::max(needCtx, std::min(maxCtx, endPos));
+        }
+        batcher->ensurePool(layers, C, needCtx);
+
+        std::vector<std::vector<unsigned>> outputs(C);
+        std::vector<unsigned> slotPos(C, 0u), plePrev(C, NGram::eos), plePrev2(C, NGram::eos), curTok(C, 0u);
+        std::vector<unsigned> activeSlots;
+        activeSlots.reserve(C);
+        auto isStop = [&](unsigned id) { return !ignoreEos && (id == 248044u || id == 248046u); };
+
+        // Phase 1: Prefill all C prompts using existing fast PrefillEngine and snapshot state into BatchPool.
+        auto pf0 = std::chrono::steady_clock::now();
+        for (unsigned s = 0; s < C; ++s) {
+            if (pos) reset();
+            prompt(prompts[s], HeadMode::Argmax);
+            unsigned firstTok = argmaxToken();
+            batcher->saveSlot(layers, s, pos);
+            slotPos[s] = pos;
+            if (ple) { plePrev[s] = ple->prev; plePrev2[s] = ple->prev2; }
+            outputs[s].push_back(firstTok);
+            if (!isStop(firstTok) && limits[s] > 1u && slotPos[s] < maxCtx) {
+                curTok[s] = firstTok;
+                activeSlots.push_back(s);
+            }
+        }
+        double pfMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pf0).count();
+
+        // Phase 2: Lockstep batched decode across active slots with dynamic compaction.
+        auto dec0 = std::chrono::steady_clock::now();
+        unsigned totalDecTok = 0u, steps = 0u;
+        std::vector<unsigned> stepTok, stepPos;
+        std::vector<uint32_t> nextIds;
+        while (!activeSlots.empty()) {
+            unsigned M = unsigned(activeSlots.size());
+            stepTok.resize(M);
+            stepPos.resize(M);
+            nextIds.resize(M);
+            for (unsigned m = 0; m < M; ++m) {
+                unsigned s = activeSlots[m];
+                stepTok[m] = curTok[s];
+                stepPos[m] = slotPos[s];
+            }
+            batcher->decodeStep(layers, ple.get(), table,
+                                stepTok.data(), activeSlots.data(), stepPos.data(),
+                                plePrev.data(), plePrev2.data(), M, nextIds.data());
+            totalDecTok += M;
+            ++steps;
+            std::vector<unsigned> nextActive;
+            nextActive.reserve(M);
+            for (unsigned m = 0; m < M; ++m) {
+                unsigned s = activeSlots[m];
+                unsigned tok = nextIds[m];
+                slotPos[s] += 1u;
+                outputs[s].push_back(tok);
+                curTok[s] = tok;
+                if (!isStop(tok) && outputs[s].size() < limits[s] && slotPos[s] < maxCtx) {
+                    nextActive.push_back(s);
+                }
+            }
+            activeSlots.swap(nextActive);
+        }
+        double decMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - dec0).count();
+        double aggTps = (decMs > 0.0 && totalDecTok > 0u) ? (1e3 * double(totalDecTok) / decMs) : 0.0;
+        double slotTps = (decMs > 0.0 && steps > 0u) ? (1e3 * double(steps) / decMs) : 0.0;
+        if (outMetrics) {
+            outMetrics->prefillMs = pfMs;
+            outMetrics->decodeMs = decMs;
+            outMetrics->aggTps = aggTps;
+            outMetrics->slotTps = slotTps;
+            outMetrics->totalDecTokens = totalDecTok;
+            outMetrics->steps = steps;
+        }
+        return outputs;
+    }
+
     unsigned argmaxToken() const {
         auto out=static_cast<const uint32_t*>(ws.argmaxOut.contents);
         require(out[1]==1u,"Non-finite logits");
@@ -313,6 +414,55 @@ int main(int argc,char **argv) {
                 require(d.pos>0,"Missing prompts");
                 return 0;
             }
+            if (mode=="batchcheck") {
+                unsigned C = argc>=4 ? parse(argv[3], 32) : 4;
+                unsigned genN = argc>=5 ? parse(argv[4], 256) : 64;
+                Decoder d(argv[1], 56, ctx, q8Dense);
+                // Build C distinct deterministic prompts
+                std::vector<std::vector<unsigned>> prompts(C);
+                std::vector<unsigned> limits(C, genN);
+                for (unsigned s = 0; s < C; ++s) {
+                    unsigned plen = 24u + (s % 5u) * 7u;
+                    prompts[s].resize(plen);
+                    prompts[s][0] = 248045u;
+                    for (unsigned j = 1; j < plen; ++j)
+                        prompts[s][j] = ((s * 997u + j * 131u + 42u) % 50000u) + 100u;
+                }
+                // 1. Reference C=1 decode on slot 0 and last slot
+                auto runRef = [&](const std::vector<unsigned> &p) {
+                    if (d.pos) d.reset();
+                    d.prompt(p, Decoder::HeadMode::Argmax);
+                    std::vector<unsigned> ref;
+                    for (unsigned i = 0; i < genN; ++i) {
+                        unsigned id = d.argmaxToken();
+                        ref.push_back(id);
+                        if (i + 1 < genN) d.step(id, Decoder::HeadMode::Argmax);
+                    }
+                    return ref;
+                };
+                auto ref0 = runRef(prompts[0]);
+                auto refLast = (C > 1u) ? runRef(prompts[C - 1u]) : ref0;
+                // 2. Run C-slot batched decode (ignoreEos=true for full genN comparison & speed)
+                Decoder::BatchMetrics bm{};
+                auto outs = d.generateBatch(prompts, limits, &bm, true);
+                auto countMatch = [&](const std::vector<unsigned> &a, const std::vector<unsigned> &b) {
+                    unsigned m = 0, firstDiff = unsigned(a.size());
+                    for (unsigned i = 0; i < a.size() && i < b.size(); ++i) {
+                        if (a[i] == b[i]) ++m;
+                        else if (firstDiff == a.size()) firstDiff = i;
+                    }
+                    return std::pair<unsigned, unsigned>{m, firstDiff};
+                };
+                auto [m0, d0] = countMatch(ref0, outs[0]);
+                auto [mL, dL] = countMatch(refLast, outs[C - 1u]);
+                std::cout << "[batchcheck] C=" << C << " gen=" << genN << " q8=" << q8Dense
+                          << " | slot0_parity=" << m0 << "/" << genN << " (first_diff=" << d0 << ")"
+                          << " | slot" << (C - 1u) << "_parity=" << mL << "/" << genN << " (first_diff=" << dL << ")\n"
+                          << "[batchcheck] prefill=" << bm.prefillMs << "ms | decode=" << bm.decodeMs
+                          << "ms (" << (bm.steps ? bm.decodeMs / bm.steps : 0.0) << " ms/step)"
+                          << " | agg=" << bm.aggTps << " tok/s | per_slot=" << bm.slotTps << " tok/s\n";
+                return (m0 == genN && mL == genN) ? 0 : 2;
+            }
             if (mode=="worker") {
                 Decoder d(argv[1],56,ctx,q8Dense,drafterPath);
                 std::cout<<"READY"<<std::endl;
@@ -322,7 +472,50 @@ int main(int argc,char **argv) {
                     std::istringstream in(line);
                     std::string cmd; in>>cmd;
                     if (cmd=="QUIT") break;
-                    require(cmd=="STREAM","Expected STREAM <limit> <id0> <id1> ...");
+                    if (cmd=="BATCH") {
+                        std::string limStr, payload;
+                        in >> limStr >> payload;
+                        unsigned defaultLim = parse(limStr.c_str(), ctx);
+                        std::vector<std::vector<unsigned>> prompts;
+                        std::vector<unsigned> limits;
+                        bool ok = !payload.empty();
+                        std::istringstream ps(payload);
+                        for (std::string item; std::getline(ps, item, ';'); ) {
+                            if (item.empty()) continue;
+                            unsigned lim = defaultLim;
+                            size_t colon = item.find(':');
+                            if (colon != std::string::npos) {
+                                lim = parse(item.substr(0, colon).c_str(), ctx);
+                                item = item.substr(colon + 1);
+                            }
+                            std::vector<unsigned> ids;
+                            std::istringstream is(item);
+                            for (std::string v; std::getline(is, v, ','); ) {
+                                if (!v.empty()) ids.push_back(parse(v.c_str(), 248319));
+                            }
+                            if (ids.empty() || ids.size() + lim - 1u > ctx) { ok = false; break; }
+                            prompts.push_back(std::move(ids));
+                            limits.push_back(lim);
+                        }
+                        if (!ok || prompts.empty() || prompts.size() > BatchDecoder::MaxSlots) {
+                            std::cout << "ERR batch_invalid_or_context" << std::endl;
+                            continue;
+                        }
+                        Decoder::BatchMetrics bm{};
+                        auto outs = d.generateBatch(prompts, limits, &bm, false);
+                        std::cout << "BATCH_RESULT " << outs.size() << " " << bm.prefillMs
+                                  << " " << bm.aggTps << " " << bm.slotTps << " ";
+                        for (size_t s = 0; s < outs.size(); ++s) {
+                            if (s) std::cout << ";";
+                            for (size_t j = 0; j < outs[s].size(); ++j) {
+                                if (j) std::cout << ",";
+                                std::cout << outs[s][j];
+                            }
+                        }
+                        std::cout << std::endl;
+                        continue;
+                    }
+                    require(cmd=="STREAM","Expected STREAM or BATCH");
                     std::string limStr; in>>limStr;
                     unsigned limit=parse(limStr.c_str(),ctx);
                     std::vector<unsigned> ids;

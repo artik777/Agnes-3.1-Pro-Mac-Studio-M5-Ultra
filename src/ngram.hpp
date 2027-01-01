@@ -180,5 +180,75 @@ struct NGram {
             dst+=160;
         }
     }
+    // Independent multi-slot N-gram lookup for batched decode (C=1..32 concurrent sequences).
+    void lookupSlots(const unsigned *tokens, const unsigned *slotIds,
+                     unsigned *prevArr, unsigned *prev2Arr, unsigned M, Buffer dstBuf) {
+        std::vector<uint32_t> allIdx(size_t(M) * 16u);
+        for (unsigned m = 0; m < M; ++m) {
+            unsigned s = slotIds[m], tok = tokens[m];
+            unsigned p1 = prevArr[s], p2 = prev2Arr[s];
+            uint64_t mix = mul[0] * tok ^ mul[1] * p1;
+            for (unsigned h = 0; h < 16; ++h) {
+                if (h == 8) mix ^= mul[2] * p2;
+                int64_t rem = std::bit_cast<int64_t>(mix) % int64_t(sizes[h]);
+                if (rem < 0) rem += int64_t(sizes[h]);
+                allIdx[size_t(m) * 16u + h] = offsets[h] + rem;
+            }
+            prev2Arr[s] = (tok == eos) ? eos : p1;
+            prevArr[s] = tok;
+        }
+        float *out = static_cast<float *>(dstBuf.contents);
+        const uint32_t *idxPtr = allIdx.data();
+        const auto *partsPtr = parts.data();
+        dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
+        if (M >= 8u) {
+            unsigned nWorkers = std::min(32u, M * 2u);
+            size_t totalSlots = size_t(M) * 16u;
+            dispatch_apply(nWorkers, q, ^(size_t w) {
+                size_t lo = (w * totalSlots) / nWorkers, hi = ((w + 1) * totalSlots) / nWorkers;
+                for (size_t slot = lo; slot < hi; ++slot) {
+                    unsigned id = idxPtr[slot];
+                    const auto &part = partsPtr[id / rows];
+                    size_t r = id % rows;
+                    const uint8_t *rq = part.qPtr + r * 160u;
+                    const uint8_t *rs = part.sPtr + r * 10u;
+                    const uint8_t *rb = part.bPtr + r * 10u;
+                    float *d = out + slot * 160u;
+                    for (unsigned g = 0; g < 5; ++g) {
+                        float scale = meta(rs + 2 * g, part.fp16), bias = meta(rb + 2 * g, part.fp16);
+                        const uint8_t *gq = rq + 32 * g;
+                        for (unsigned k = 0; k < 32; ++k) d[32 * g + k] = scale * gq[k] + bias;
+                    }
+                }
+            });
+            return;
+        }
+        std::vector<uint8_t> qbuf(size_t(M) * 16u * 160u), sbuf(size_t(M) * 16u * 10u), bbuf(size_t(M) * 16u * 10u);
+        uint8_t *qp = qbuf.data(), *sp = sbuf.data(), *bp = bbuf.data();
+        std::atomic<bool> ok{true};
+        std::atomic<bool> *okp = &ok;
+        dispatch_apply(size_t(M) * 48u, q, ^(size_t task) {
+            size_t slot = task / 3, kind = task % 3;
+            unsigned id = idxPtr[slot];
+            const auto &part = partsPtr[id / rows];
+            size_t r = id % rows;
+            ssize_t got = 0;
+            if (kind == 0)      got = pread(part.fd, qp + slot * 160u, 160, off_t(part.qOff + r * 160u));
+            else if (kind == 1) got = pread(part.fd, sp + slot * 10u,  10,  off_t(part.sOff + r * 10u));
+            else                got = pread(part.fd, bp + slot * 10u,  10,  off_t(part.bOff + r * 10u));
+            if (got != (kind == 0 ? 160 : 10)) okp->store(false);
+        });
+        require(ok.load(), "PLE slot pread failed");
+        float *dst = out;
+        for (size_t slot = 0; slot < size_t(M) * 16u; ++slot) {
+            bool fp16 = parts[allIdx[slot] / rows].fp16;
+            for (unsigned g = 0; g < 5; ++g) {
+                float scale = meta(sp + slot * 10u + 2 * g, fp16), bias = meta(bp + slot * 10u + 2 * g, fp16);
+                const uint8_t *rowq = qp + slot * 160u + 32 * g;
+                for (unsigned k = 0; k < 32; ++k) dst[32 * g + k] = scale * rowq[k] + bias;
+            }
+            dst += 160;
+        }
+    }
 };
 } // namespace agnes
