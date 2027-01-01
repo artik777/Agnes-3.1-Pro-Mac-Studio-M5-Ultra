@@ -1,0 +1,165 @@
+"""Streaming E6-N8 RTN packer. MLX is used offline only."""
+import argparse
+from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
+import fcntl
+import hashlib
+import json
+from pathlib import Path
+import shutil
+from huggingface_hub import hf_hub_download, whoami
+from time import perf_counter
+
+import mlx.core as mx
+
+ROOT = Path(__file__).resolve().parent
+REV = '37995d60ea48f31300f43421542dd8cf62be0f58'
+REPO = 'Blackfrost-Research/Agnes-3.1-Pro-DERISKED'
+URL = f'https://huggingface.co/{REPO}/resolve/{REV}/'
+OUT = ROOT / ('mlx-e6-n8-' + REV[:8])
+
+
+def policy(key):
+    if '.mlp.experts.' in key:
+        return 6, 64
+    if '.ngram_embedding.shard_' in key:
+        return 8, 32
+    return None
+
+
+def pack(weights):
+    result = {}
+    for key, x in weights.items():
+        spec = policy(key)
+        if not spec:
+            result[key] = x
+            continue
+        bits, group = spec
+        if x.dtype != mx.bfloat16 or x.shape[-1] % group:
+            raise ValueError((key, x.shape, x.dtype))
+        q, s, b = mx.quantize(x, bits=bits, group_size=group, mode='affine')
+        result.update({key: q, key+'.scales': s, key+'.biases': b})
+    return result
+
+
+def schema(weights):
+    return {k: (tuple(v.shape), v.dtype) for k,v in weights.items()}
+
+
+def validate(path, keys):
+    data = mx.load(str(path))
+    expected = set(keys)
+    for k in keys:
+        if not policy(k):
+            continue
+        bits, group = policy(k)
+        shape = (2500012,160) if bits == 8 else (
+            (512,1280,2560) if k.endswith('gate_up_proj') else (512,2560,640))
+        for suffix, width, dtype in [('', shape[-1]*bits//32, mx.uint32),
+                                     ('.scales', shape[-1]//group, mx.bfloat16),
+                                     ('.biases', shape[-1]//group, mx.bfloat16)]:
+            name = k+suffix
+            expected.add(name)
+            if data[name].shape != (*shape[:-1], width) or data[name].dtype != dtype:
+                raise ValueError(f'wrong packed shape or dtype: {name}')
+    if data.keys() != expected:
+        raise ValueError(f'wrong keys: {path}')
+    return schema(data)
+
+
+def download(path, sha):
+    start = perf_counter()
+    hf_hub_download(repo_id=REPO, filename=path.name, revision=REV,
+                    token=True, local_dir=path.parent)
+    with path.open('rb') as f:
+        if hashlib.file_digest(f, 'sha256').hexdigest() != sha:
+            path.unlink()
+            raise ValueError('SHA256 mismatch: '+path.name)
+    return perf_counter()-start
+
+
+def convert(src, keys, dest, elapsed):
+    weights = mx.load(str(src))
+    if weights.keys() != keys:
+        raise ValueError(src.name)
+    mx.eval(weights)
+    start = perf_counter()
+    data = pack(weights)
+    mx.eval(data)
+    quant = perf_counter()-start
+    stage = src.with_name('packed.safetensors')
+    mx.save_safetensors(str(stage), data)
+    if validate(stage, keys) != schema(data):
+        raise ValueError('output schema: '+src.name)
+    stage.replace(dest)
+    print(f'{src.name} fetch+sha={elapsed:.2f}s quant={quant:.3f}s '
+          f'quant+save+verify={perf_counter()-start:.2f}s bytes={dest.stat().st_size}', flush=True)
+
+
+def build(files, hashes, jobs):
+    pending = []
+    for name, keys in files.items():
+        if (OUT/name).exists():
+            validate(OUT/name, keys)
+        else:
+            pending.append(name)
+    if not pending:
+        return
+    print(f"HF auth: {whoami(token=True)['name']} | workers={jobs} | pending={len(pending)}", flush=True)
+    # Keep HF partial downloads across restarts, not a second complete BF16 cache.
+    tmp = OUT / '.incoming'
+    tmp.mkdir(exist_ok=True)
+    started, received = perf_counter(), 0
+    with ThreadPoolExecutor(jobs) as pool:
+        active = {}
+        while pending or active:
+            while pending and len(active) < jobs:
+                if shutil.disk_usage(OUT).free < ((jobs*5+12) << 30):
+                    raise OSError('Low free space; resume after freeing space')
+                name = pending.pop(0)
+                active[pool.submit(download, tmp/name, hashes[name])] = name
+            done, _ = wait(active, return_when=FIRST_COMPLETED)
+            for future in done:
+                name = active.pop(future)
+                src = tmp/name
+                elapsed = future.result()
+                received += src.stat().st_size
+                convert(src, files[name], OUT/name, elapsed)
+                src.unlink()
+                mx.clear_cache()
+                print(f'Completed input throughput: {received/1e6/(perf_counter()-started):.1f} MB/s', flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--build', action='store_true')
+    parser.add_argument('--layer-zero', action='store_true', help='only pack shards needed by decoder layer 0')
+    parser.add_argument('--jobs', type=int, choices=range(1,9), default=8)
+    args = parser.parse_args()
+    index = json.loads((ROOT/'model.safetensors.index.json').read_text())
+    weights = index['weight_map']
+    specs = {k: policy(k) for k in weights if policy(k)}
+    experts = 56*512*3*640*2560
+    ngram = 128*2500012*160
+    size = index['metadata']['total_size'] - experts*(2-6/8-4/64) - ngram*(2-1-4/32)
+    names = sorted(set(weights.values()))
+    print(f'{len(names)} shards, {len(specs)} quantized tensors, estimated {size/2**30:.2f} GiB', flush=True)
+    if not args.build:
+        return
+    hashes = {p.removeprefix('./'): h for h,p in (line.split(maxsplit=1) for line in (ROOT/'SHA256SUMS').read_text().splitlines() if line.strip())}
+    files = {name: {k for k,v in weights.items() if v == name} for name in names}
+    if args.layer_zero:
+        files = {name: keys for name,keys in files.items() if any(k.startswith('model.language_model.layers.0.') for k in keys)}
+    OUT.mkdir(exist_ok=True)
+    with (OUT/'.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        build(files, hashes, args.jobs)
+        if not args.layer_zero:
+            manifest = dict(revision=REV, mode='affine', bits_group=specs, original_weight_map=weights)
+            tmp = OUT/'archive.tmp'
+            tmp.write_text(json.dumps(manifest, indent=2))
+            tmp.replace(OUT/'archive.json')
+            print('Complete:', sum((OUT/n).stat().st_size for n in names), 'bytes')
+
+
+if __name__ == '__main__':
+    main()

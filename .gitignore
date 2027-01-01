@@ -1,0 +1,7 @@
+build/
+__pycache__/
+*.safetensors
+mlx-*/
+repo.json
+.DS_Store
+*.bin
