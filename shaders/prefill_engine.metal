@@ -865,6 +865,71 @@ void pf_moe_gather_pc(device const uint4 *aI8, device const float *aSc,
     }
 }
 
+// 200 TOPS single-call dynamic_extent 32x128 NAX gate+up for ALL 512 RHT-64 PC experts (less MoE padding + 0 spill!).
+[[kernel, max_total_threads_per_threadgroup(128)]]
+void pf_expert_up_pc_nax32(device int8_t *A, device const float *As,
+                           device int8_t *W, device const float *Ws,
+                           device const uint *tileExp, device const uint *tileBase,
+                           device bfloat *out, uint2 tg [[threadgroup_position_in_grid]],
+                           uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float s_as[32], s_ws[128];
+    uint e = tileExp[tg.y];
+    if (e >= 512u) return;
+    uint row0 = tileBase[tg.y];
+    int n0 = int(tg.x) * 128; // 10 tiles = 1280 rows
+    using D = dextents<int32_t, 2>;
+    tensor<device int8_t, D, tensor_inline> tA(A + ulong(row0) * 2560u, D(2560, 32));
+    tensor<device int8_t, D, tensor_inline> tW(W + ulong(e) * 1280u * 2560u, D(2560, 1280));
+    constexpr auto desc = matmul2d_descriptor(32, 128, int(dynamic_extent), false, true, true, matmul2d_descriptor::mode::multiply);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    auto sA = tA.slice<dynamic_extent, 32>(0, 0);
+    auto sW = tW.slice<dynamic_extent, 128>(0, n0);
+    auto dots = op.get_destination_cooperative_tensor<decltype(sA), decltype(sW), int32_t>();
+    op.run(sA, sW, dots);
+    if (tid < 32u) s_as[tid] = As[row0 + tid];
+    s_ws[tid] = Ws[ulong(e) * 1280u + uint(n0) + tid];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    device bfloat *dst = out + ulong(row0) * 1280u;
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < dots.get_capacity(); ++i) if (dots.is_valid_element(i)) {
+        auto idx = dots.get_multidimensional_index(i);
+        dst[ulong(idx[1]) * 1280u + uint(n0 + idx[0])] = bfloat(float(dots[i]) * s_as[idx[1]] * s_ws[idx[0]]);
+    }
+}
+
+// 200 TOPS single-call dynamic_extent 32x128 NAX down_proj * prob for ALL 512 RHT-64 PC experts!
+[[kernel, max_total_threads_per_threadgroup(128)]]
+void pf_expert_down_pc_nax32(device int8_t *A, device const float *As,
+                             device int8_t *W, device const float *Ws,
+                             device const uint *tileExp, device const uint *tileBase,
+                             device const float *bktProb, device bfloat *slotOut,
+                             uint2 tg [[threadgroup_position_in_grid]],
+                             uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float s_as[32], s_ws[128];
+    uint e = tileExp[tg.y];
+    if (e >= 512u) return;
+    uint row0 = tileBase[tg.y];
+    int n0 = int(tg.x) * 128; // 20 tiles = 2560 rows
+    using D = dextents<int32_t, 2>;
+    tensor<device int8_t, D, tensor_inline> tA(A + ulong(row0) * 640u, D(640, 32));
+    tensor<device int8_t, D, tensor_inline> tW(W + ulong(e) * 2560u * 640u, D(640, 2560));
+    constexpr auto desc = matmul2d_descriptor(32, 128, int(dynamic_extent), false, true, true, matmul2d_descriptor::mode::multiply);
+    matmul2d<desc, execution_simdgroups<4>> op;
+    auto sA = tA.slice<dynamic_extent, 32>(0, 0);
+    auto sW = tW.slice<dynamic_extent, 128>(0, n0);
+    auto dots = op.get_destination_cooperative_tensor<decltype(sA), decltype(sW), int32_t>();
+    op.run(sA, sW, dots);
+    if (tid < 32u) s_as[tid] = As[row0 + tid] * bktProb[row0 + tid];
+    s_ws[tid] = Ws[ulong(e) * 2560u + uint(n0) + tid];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    device bfloat *dst = slotOut + ulong(row0) * 2560u;
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < dots.get_capacity(); ++i) if (dots.is_valid_element(i)) {
+        auto idx = dots.get_multidimensional_index(i);
+        dst[ulong(idx[1]) * 2560u + uint(n0 + idx[0])] = bfloat(float(dots[i]) * s_as[idx[1]] * s_ws[idx[0]]);
+    }
+}
+
 // 200 TOPS single-call dynamic_extent 64x128 NAX gate+up for ALL 512 RHT-64 PC experts (0 K-loop, 0 spill!).
 [[kernel, max_total_threads_per_threadgroup(128)]]
 void pf_expert_up_pc_nax(device int8_t *A, device const float *As,
@@ -1754,6 +1819,22 @@ void pf_expert_down_bkt(device const uchar *w, device const Scale2 *sb,
     }
 }
 
+// Gather 10 bucketed bfloat expert outputs + gated shared expert into moe[M, 2560] (for fused inject into next layer's HC norm!).
+[[kernel, max_total_threads_per_threadgroup(256)]]
+void pf_moe_scatter_only(device const bfloat *slotOut, device const uint *slotToBkt,
+                         device const float *sharedGate, device float *moe,
+                         constant uint &M, IDX) {
+    if (i >= M * 2560u) return;
+    uint m = i / 2560u, r = i % 2560u;
+    float sum = moe[i] * logistic(sharedGate[m]);
+    device const uint *map = slotToBkt + m * 10u;
+    #pragma clang loop unroll(full)
+    for (uint s = 0u; s < 10u; ++s) {
+        sum += float(slotOut[ulong(map[s]) * 2560u + r]);
+    }
+    moe[i] = sum;
+}
+
 // Gather 10 bucketed bfloat expert outputs per token + gated shared expert + 4-stream inject (M*2560 threads).
 [[kernel, max_total_threads_per_threadgroup(256)]]
 void pf_moe_scatter_inject(device const bfloat *slotOut, device const uint *slotToBkt,
@@ -2042,10 +2123,41 @@ void pf_conv_save_hist(device const float *qkv, device float *history, constant 
     history[i * 3u + 2u] = qkv[ulong(M - 1u) * 10240u + i];
 }
 
-// Step 2: Per-chunk WY factorization (Grid: (nChunks, 48) TGs x 128 threads, 24.75 KB SRAM, 113-TFLOPS Half-NAX!).
-// Exact FP32 inversion T = (I + L)^{-1} in s_T, half NAX for KK^T, QK^T, wyU, wyW!
+// Step 1c: Deduplicated GQA-16 KK^T and QK^T (Grid: (nChunks, 16) = 512 TGs x 128 threads, 0 KB SRAM!).
+// Avoids 3x redundant KK^T & QK^T NAX GEMMs across the 48 V heads!
 [[kernel, max_total_threads_per_threadgroup(128)]]
-void pf_delta_wy_prep(device half *wyQ, device half *wyK, device half *wyV,
+void pf_delta_wy_qk(device half *wyQ, device half *wyK,
+                    device half *wyKK, device half *wyQK,
+                    constant uint2 &mp, // {M, Mpad64}
+                    uint2 tg [[threadgroup_position_in_grid]]) {
+    uint Mpad = mp.y, nChunks = Mpad >> 6;
+    uint c = tg.x, qh = tg.y, t0 = c * 64u;
+    using D = dextents<int32_t, 2>;
+    tensor<device half, D, tensor_inline> tK(wyK + (ulong(qh) * Mpad + t0) * 128u, D(128, 64));
+    tensor<device half, D, tensor_inline> tQ(wyQ + (ulong(qh) * Mpad + t0) * 128u, D(128, 64));
+    constexpr auto d64x64x128 = matmul2d_descriptor(64, 64, 128, false, true, false, matmul2d_descriptor::mode::multiply);
+    matmul2d<d64x64x128, execution_simdgroups<4>> opDot;
+    auto kk = opDot.get_destination_cooperative_tensor<decltype(tK), decltype(tK), float>();
+    opDot.run(tK, tK, kk);
+    device half *kkDst = wyKK + (ulong(qh) * nChunks + c) * 4096u;
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < kk.get_capacity(); ++i) if (kk.is_valid_element(i)) {
+        auto idx = kk.get_multidimensional_index(i);
+        kkDst[uint(idx[1]) * 64u + uint(idx[0])] = half(kk[i]);
+    }
+    auto qk = opDot.get_destination_cooperative_tensor<decltype(tQ), decltype(tK), float>();
+    opDot.run(tQ, tK, qk);
+    device half *qkDst = wyQK + (ulong(qh) * nChunks + c) * 4096u;
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < qk.get_capacity(); ++i) if (qk.is_valid_element(i)) {
+        auto idx = qk.get_multidimensional_index(i);
+        qkDst[uint(idx[1]) * 64u + uint(idx[0])] = half(qk[i]);
+    }
+}
+
+// Step 2: Per-chunk WY factorization (Grid: (nChunks, 48) TGs x 128 threads, reads deduplicated wyKK/wyQK!).
+[[kernel, max_total_threads_per_threadgroup(128)]]
+void pf_delta_wy_prep(device half *wyKK, device half *wyQK, device half *wyK, device half *wyV,
                       device const float *wyG, device const float *betaBuf,
                       device half *wyW, device half *wyU, device half *wyM,
                       device float *wyGamma, device float *wyChunkDec,
@@ -2053,7 +2165,7 @@ void pf_delta_wy_prep(device half *wyQ, device half *wyK, device half *wyV,
                       uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
     threadgroup float s_T[64 * 64];  // 16 KB exact FP32
     threadgroup half  s_Th[64 * 64]; //  8 KB half NAX operand
-    threadgroup float s_gam[64], s_bet[64], s_row[64];
+    threadgroup float s_gam[64], s_bet[64];
     uint M = mp.x, Mpad = mp.y, nChunks = Mpad >> 6;
     uint c = tg.x, h = tg.y, qh = h / 3u;
     uint t0 = c * 64u;
@@ -2075,22 +2187,15 @@ void pf_delta_wy_prep(device half *wyQ, device half *wyK, device half *wyV,
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    using D = dextents<int32_t, 2>;
-    tensor<device half, D, tensor_inline> tK(wyK + (ulong(qh) * Mpad + t0) * 128u, D(128, 64));
-    tensor<device half, D, tensor_inline> tQ(wyQ + (ulong(qh) * Mpad + t0) * 128u, D(128, 64));
-    tensor<device half, D, tensor_inline> tV(wyV + (ulong(h)  * Mpad + t0) * 128u, D(128, 64));
-    auto tTh = tensor<threadgroup half, extents<int32_t, 64, 64>, tensor_inline>(s_Th, extents<int32_t, 64, 64>());
-
-    // 1. KK^T (half NAX -> float) -> strictly lower-triangular L in FP32 s_T
-    constexpr auto d64x64x128 = matmul2d_descriptor(64, 64, 128, false, true, false, matmul2d_descriptor::mode::multiply);
-    matmul2d<d64x64x128, execution_simdgroups<4>> opDot;
-    auto kk = opDot.get_destination_cooperative_tensor<decltype(tK), decltype(tK), float>();
-    opDot.run(tK, tK, kk);
-    #pragma clang loop unroll(full)
-    for (int i = 0; i < kk.get_capacity(); ++i) if (kk.is_valid_element(i)) {
-        auto idx = kk.get_multidimensional_index(i);
-        uint r = idx[1], col = idx[0];
-        s_T[r * 64u + col] = (r < len && col < r) ? (s_bet[r] * exp(s_gam[r] - s_gam[col]) * kk[i]) : 0.f;
+    // 1. Load precomputed KK^T -> strictly lower-triangular L in FP32 s_T, and precomputed QK^T -> causal wyM!
+    device const half *kkSrc = wyKK + (ulong(qh) * nChunks + c) * 4096u;
+    device const half *qkSrc = wyQK + (ulong(qh) * nChunks + c) * 4096u;
+    device half *mDst = wyM + (ulong(h) * nChunks + c) * 4096u;
+    for (uint e = tid; e < 4096u; e += 128u) {
+        uint r = e >> 6, col = e & 63u;
+        float dec = (r < len && col <= r) ? exp(s_gam[r] - s_gam[col]) : 0.f;
+        s_T[e] = (r < len && col < r) ? (s_bet[r] * dec * float(kkSrc[e])) : 0.f;
+        mDst[e] = (r < len && col <= r) ? half(dec * float(qkSrc[e])) : half(0.h);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -2188,18 +2293,11 @@ void pf_delta_wy_prep(device half *wyQ, device half *wyK, device half *wyV,
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // 3. QK^T (half NAX -> float) -> causal intra-chunk attention matrix wyM[h, c, 64, 64] (half)
-    auto qk = opDot.get_destination_cooperative_tensor<decltype(tQ), decltype(tK), float>();
-    opDot.run(tQ, tK, qk);
-    device half *mDst = wyM + (ulong(h) * nChunks + c) * 4096u;
-    #pragma clang loop unroll(full)
-    for (int i = 0; i < qk.get_capacity(); ++i) if (qk.is_valid_element(i)) {
-        auto idx = qk.get_multidimensional_index(i);
-        uint r = idx[1], col = idx[0];
-        mDst[r * 64u + col] = (r < len && col <= r) ? half(exp(s_gam[r] - s_gam[col]) * qk[i]) : half(0.h);
-    }
-
-    // 4. Scale columns of s_T by beta into s_Th -> wyU = (T * diag(beta)) @ V (half NAX -> half!)
+    // 3. Scale columns of s_T by beta into s_Th -> wyU = (T * diag(beta)) @ V (half NAX -> half!)
+    using D = dextents<int32_t, 2>;
+    tensor<device half, D, tensor_inline> tK(wyK + (ulong(qh) * Mpad + t0) * 128u, D(128, 64));
+    tensor<device half, D, tensor_inline> tV(wyV + (ulong(h)  * Mpad + t0) * 128u, D(128, 64));
+    auto tTh = tensor<threadgroup half, extents<int32_t, 64, 64>, tensor_inline>(s_Th, extents<int32_t, 64, 64>());
     for (uint e = tid; e < 4096u; e += 128u) {
         float v = s_T[e] * s_bet[e & 63u];
         s_T[e] = v;

@@ -9,7 +9,7 @@ namespace agnes {
 // + zero-syscall mapped parallel gather for batched prefill (M >= 32).
 struct NGram {
     static constexpr unsigned rows = 2500012, eos = 248044;
-    struct Part { int fd; size_t qOff, sOff, bOff; const uint8_t *qPtr, *sPtr, *bPtr; };
+    struct Part { int fd; size_t qOff, sOff, bOff; const uint8_t *qPtr, *sPtr, *bPtr; bool fp16; };
     struct Map { void *ptr; size_t len; };
     std::map<std::string, int> fds;
     std::map<std::string, Map> maps;
@@ -34,8 +34,11 @@ struct NGram {
         for (unsigned i=0;i<parts.size();++i) {
             auto k=p+"ngram_embedding.shard_"+std::to_string(i)+".weight";
             auto sq=w.locate(k,@[@(rows),@40],@"U32");
-            auto ss=w.locate(k+".scales",@[@(rows),@5],@"BF16");
-            auto sb=w.locate(k+".biases",@[@(rows),@5],@"BF16");
+            NSString *sdtype = w.dtypeOf(k+".scales");
+            bool isFp16 = [sdtype isEqualToString:@"F16"];
+            require(isFp16 || [sdtype isEqualToString:@"BF16"],"Expected F16 or BF16 PLE scales");
+            auto ss=w.locate(k+".scales",@[@(rows),@5],sdtype);
+            auto sb=w.locate(k+".biases",@[@(rows),@5],sdtype);
             require(sq.path==ss.path && sq.path==sb.path,"Expected co-located PLE shard");
             auto it=fds.find(sq.path);
             if (it==fds.end()) {
@@ -49,7 +52,7 @@ struct NGram {
             }
             auto *base=static_cast<const uint8_t*>(maps.at(sq.path).ptr);
             parts[i]={it->second,sq.offset,ss.offset,sb.offset,
-                      base+sq.offset,base+ss.offset,base+sb.offset};
+                      base+sq.offset,base+ss.offset,base+sb.offset,isFp16};
         }
     }
     ~NGram() {
@@ -59,7 +62,12 @@ struct NGram {
     NGram(const NGram &) = delete;
     NGram &operator=(const NGram &) = delete;
 
-    static float bf(const uint8_t *p) {
+    static float meta(const uint8_t *p, bool fp16) {
+        if (fp16) {
+            _Float16 h;
+            memcpy(&h, p, 2);
+            return float(h);
+        }
         uint16_t bits;
         memcpy(&bits,p,2);
         return std::bit_cast<float>(uint32_t(bits)<<16);
@@ -94,8 +102,9 @@ struct NGram {
         require(ok.load(), "PLE pread failed");
         float *dst=static_cast<float*>(embedding.contents);
         for (unsigned h=0;h<16;++h) {
+            bool fp16 = parts[indices[h]/rows].fp16;
             for (unsigned g=0;g<5;++g) {
-                float scale=bf(sbuf+h*10+2*g), bias=bf(bbuf+h*10+2*g);
+                float scale=meta(sbuf+h*10+2*g, fp16), bias=meta(bbuf+h*10+2*g, fp16);
                 const uint8_t *rowq=qbuf+h*160+32*g;
                 for (unsigned k=0;k<32;++k) dst[32*g+k]=scale*rowq[k]+bias;
             }
@@ -136,7 +145,7 @@ struct NGram {
                     const uint8_t *rb = part.bPtr + r * 10u;
                     float *d = out + slot * 160u;
                     for (unsigned g = 0; g < 5; ++g) {
-                        float scale = bf(rs + 2*g), bias = bf(rb + 2*g);
+                        float scale = meta(rs + 2*g, part.fp16), bias = meta(rb + 2*g, part.fp16);
                         const uint8_t *gq = rq + 32*g;
                         for (unsigned k = 0; k < 32; ++k) d[32*g + k] = scale * gq[k] + bias;
                     }
@@ -162,8 +171,9 @@ struct NGram {
         require(ok.load(),"PLE batch pread failed");
         float *dst=out;
         for (size_t slot=0;slot<size_t(M)*16u;++slot) {
+            bool fp16 = parts[allIdx[slot]/rows].fp16;
             for (unsigned g=0;g<5;++g) {
-                float scale=bf(sp+slot*10u+2*g), bias=bf(bp+slot*10u+2*g);
+                float scale=meta(sp+slot*10u+2*g, fp16), bias=meta(bp+slot*10u+2*g, fp16);
                 const uint8_t *rowq=qp+slot*160u+32*g;
                 for (unsigned k=0;k<32;++k) dst[32*g+k]=scale*rowq[k]+bias;
             }

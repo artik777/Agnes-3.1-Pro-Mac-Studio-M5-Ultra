@@ -27,7 +27,7 @@ struct PrefillEngine {
     Buffer tileExp, tileBase, bktTok, bktProb, slotToRow, tileMeta;
     Buffer moeAI8, moeAMeta, moeGateUp, moeMidI8, moeMidMeta, slotOut;
     Buffer qBf16, kBf16, vBf16;
-    Buffer wyG, wyQ, wyK, wyV, wyW, wyU, wyM, wyGamma, wyChunkDec;
+    Buffer wyG, wyQ, wyK, wyV, wyKK, wyQK, wyW, wyU, wyM, wyGamma, wyChunkDec;
 
     PrefillEngine(Metal &m, Weights &w)
         : gpu(m), weights(w),
@@ -63,6 +63,8 @@ struct PrefillEngine {
           wyQ([m.device newBufferWithLength:16ul*MaxM*128*2 options:MTLResourceStorageModeShared]),
           wyK([m.device newBufferWithLength:16ul*MaxM*128*2 options:MTLResourceStorageModeShared]),
           wyV([m.device newBufferWithLength:48ul*MaxM*128*2 options:MTLResourceStorageModeShared]),
+          wyKK([m.device newBufferWithLength:16ul*(MaxM/64)*64*64*2 options:MTLResourceStorageModeShared]),
+          wyQK([m.device newBufferWithLength:16ul*(MaxM/64)*64*64*2 options:MTLResourceStorageModeShared]),
           wyW([m.device newBufferWithLength:48ul*MaxM*128*2 options:MTLResourceStorageModeShared]),
           wyU([m.device newBufferWithLength:48ul*MaxM*128*2 options:MTLResourceStorageModeShared]),
           wyM([m.device newBufferWithLength:48ul*(MaxM/64)*64*64*2 options:MTLResourceStorageModeShared]),
@@ -213,14 +215,14 @@ struct PrefillEngine {
     }
 
     void hyper(Encoder e, const DecoderLayer &l, const std::string &p, unsigned M, unsigned Mpad,
-               bool writeBf16=false, bool fuseAttnInject=false) {
+               bool writeBf16=false, bool fuseInject=false, Buffer prevYBuf=nil) {
         int q8 = (l.q8Mode == 1 || l.q8Mode == 3) ? l.q8Mode : 0;
         Ref nw = weights.refs.at(l.prefix + p + "hc_norm.weight");
         if (q8 == 3) {
             uint32_t mp[2] = {M, Mpad};
-            uint32_t mpfInj[3] = {M, Mpad, fuseAttnInject ? 1u : 0u};
+            uint32_t mpfInj[3] = {M, Mpad, fuseInject ? 1u : 0u};
             Ref wi = weights.refs.at(l.prefix + p + "block_inject_weight.weight");
-            dispatch1D(e, "pf_hc_norm_inj_rht64", Mpad, 256, {h, nw, wi, norm, inj, aI8, aMeta, attn}, mpfInj, 12);
+            dispatch1D(e, "pf_hc_norm_inj_rht64", Mpad, 256, {h, nw, wi, norm, inj, aI8, aMeta, prevYBuf ? prevYBuf : attn}, mpfInj, 12);
             barrier(e);
             gemm(e, l.prefix + p + "input_mix_weight_down.weight", M, 320, 10240, Mpad, norm, low, q8, true);
             barrier(e);
@@ -274,11 +276,17 @@ struct PrefillEngine {
     }
 
     void encodeLayer(Encoder e, const DecoderLayer &l, unsigned pos0, unsigned M, unsigned Mpad,
-                     Buffer tapBuf=nil, VerifyState *vs=nullptr, unsigned deltaIdx=0, unsigned globalIdx=0) {
+                     Buffer tapBuf=nil, VerifyState *vs=nullptr, unsigned deltaIdx=0, unsigned globalIdx=0,
+                     bool prevMoEDeferred=false, bool deferMoEInject=false) {
         if (tapBuf) {
             static constexpr unsigned tapLayers[5] = {5, 15, 33, 43, 53};
             for (unsigned ti = 0; ti < 5u; ++ti) {
                 if (l.index == tapLayers[ti]) {
+                    if (prevMoEDeferred) {
+                        dispatch1D(e, "pf_inject", (M*10240u+255u)/256u, 256, {h, moe, inj}, &M, 4);
+                        barrier(e);
+                        prevMoEDeferred = false;
+                    }
                     uint32_t mt[2] = {M, ti};
                     dispatch1D(e, "df_capture_tap", (M*2560u+255u)/256u, 256, {h, tapBuf}, mt, 8);
                     break;
@@ -287,7 +295,7 @@ struct PrefillEngine {
         }
         if (l.index == 1) lexical(e, l, pos0, M, Mpad, vs);
         int q8 = l.q8Mode;
-        hyper(e, l, "attn_hyper_connection.", M, Mpad, l.global);
+        hyper(e, l, "attn_hyper_connection.", M, Mpad, l.global, prevMoEDeferred, moe);
         if (q8 != 3) prepAct(e, x, M, 2560, Mpad, q8, l.global || q8==0);
         if (l.global) {
             int q8kv = (l.q8Mode == 1 || l.q8Mode == 3) ? l.q8Mode : 0;
@@ -340,15 +348,21 @@ struct PrefillEngine {
                 dispatch1D(e, "pf_conv_wy_norm", (Mpad64*80u+7u)/8u, 256,
                            {qkvOut, l.history, taps, aOut, bOut, alog, bias, wyQ, wyK, wyV, wyG}, mp, 8);
                 barrier(e);
-                // Save conv history in parallel with wy_prep (zero extra barrier!)
+                // Save conv history + deduplicated GQA-16 KK^T & QK^T in parallel!
                 dispatch1D(e, "pf_conv_save_hist", (10240u+255u)/256u, 256, {qkvOut, l.history}, &M, 4);
-                [e setComputePipelineState:gpu.pipelines.at("pf_delta_wy_prep")];
+                [e setComputePipelineState:gpu.pipelines.at("pf_delta_wy_qk")];
                 [e setBuffer:wyQ offset:0 atIndex:0]; [e setBuffer:wyK offset:0 atIndex:1];
-                [e setBuffer:wyV offset:0 atIndex:2]; [e setBuffer:wyG offset:0 atIndex:3];
-                [e setBuffer:bOut offset:0 atIndex:4]; [e setBuffer:wyW offset:0 atIndex:5];
-                [e setBuffer:wyU offset:0 atIndex:6]; [e setBuffer:wyM offset:0 atIndex:7];
-                [e setBuffer:wyGamma offset:0 atIndex:8]; [e setBuffer:wyChunkDec offset:0 atIndex:9];
-                [e setBytes:mp length:8 atIndex:10];
+                [e setBuffer:wyKK offset:0 atIndex:2]; [e setBuffer:wyQK offset:0 atIndex:3];
+                [e setBytes:mp length:8 atIndex:4];
+                [e dispatchThreadgroups:MTLSizeMake(nChunks, 16u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                barrier(e);
+                [e setComputePipelineState:gpu.pipelines.at("pf_delta_wy_prep")];
+                [e setBuffer:wyKK offset:0 atIndex:0]; [e setBuffer:wyQK offset:0 atIndex:1];
+                [e setBuffer:wyK offset:0 atIndex:2]; [e setBuffer:wyV offset:0 atIndex:3];
+                [e setBuffer:wyG offset:0 atIndex:4]; [e setBuffer:bOut offset:0 atIndex:5];
+                [e setBuffer:wyW offset:0 atIndex:6]; [e setBuffer:wyU offset:0 atIndex:7];
+                [e setBuffer:wyM offset:0 atIndex:8]; [e setBuffer:wyGamma offset:0 atIndex:9];
+                [e setBuffer:wyChunkDec offset:0 atIndex:10]; [e setBytes:mp length:8 atIndex:11];
                 [e dispatchThreadgroups:MTLSizeMake(nChunks, 48u, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 barrier(e);
                 [e setComputePipelineState:gpu.pipelines.at("pf_delta_wy_recur")];
@@ -410,17 +424,17 @@ struct PrefillEngine {
                 dispatch1D(e, "pf_expert_down_reduce", (M*2560u+255u)/256u, 256, {downPart, uniqMask, numUniq, sharedGate, moe, h, inj}, &M, 4);
                 barrier(e);
             } else {
-                // aI8 & aMeta STILL hold RHT-64-quantized x! Gather directly into moeAI8/moeAMeta!
-                unsigned maxT = std::min(840u, 512u + (M * 10u + 63u) / 64u);
+                // aI8 & aMeta STILL hold RHT-64-quantized x! 32x128 dynamic_extent NAX minimizes MoE bucket padding!
+                unsigned maxT = std::min(MaxTiles, 512u + (M * 10u + 31u) / 32u);
                 uint32_t mt[2] = {M, maxT};
-                dispatch1D(e, "pf_moe_tile_plan64", 1, 256, {ids, probs, tileExp, tileBase, bktTok, bktProb, slotToRow, tileMeta}, mt, 8);
+                dispatch1D(e, "pf_moe_tile_plan", 1, 256, {ids, probs, tileExp, tileBase, bktTok, bktProb, slotToRow, tileMeta}, mt, 8);
                 barrier(e);
-                unsigned maxRows = maxT * 64u;
-                dispatch1D(e, "pf_moe_gather_pc", maxRows, 256, {aI8, aMeta, bktTok, tileMeta, moeAI8, moeAMeta});
+                unsigned maxRows = maxT * 32u;
+                dispatch1D(e, "pf_moe_gather_pc", maxRows, 160, {aI8, aMeta, bktTok, tileMeta, moeAI8, moeAMeta});
                 barrier(e);
                 prepAct(e, gate, M, 640, Mpad, q8, false);
                 gemm(e, l.prefix + "mlp.shared_expert.down_proj.weight", M, 2560, 640, Mpad, gate, moe, q8);
-                [e setComputePipelineState:gpu.pipelines.at("pf_expert_up_pc_nax")];
+                [e setComputePipelineState:gpu.pipelines.at("pf_expert_up_pc_nax32")];
                 [e setBuffer:moeAI8 offset:0 atIndex:0]; [e setBuffer:moeAMeta offset:0 atIndex:1];
                 [e setBuffer:wUp.buf offset:wUp.off atIndex:2]; [e setBuffer:scUp.buf offset:scUp.off atIndex:3];
                 [e setBuffer:tileExp offset:0 atIndex:4]; [e setBuffer:tileBase offset:0 atIndex:5];
@@ -429,14 +443,18 @@ struct PrefillEngine {
                 barrier(e);
                 dispatch1D(e, "pf_moe_swiglu_rht64_pc", maxRows, 256, {moeGateUp, bktTok, tileMeta, moeMidI8, moeMidMeta});
                 barrier(e);
-                [e setComputePipelineState:gpu.pipelines.at("pf_expert_down_pc_nax")];
+                [e setComputePipelineState:gpu.pipelines.at("pf_expert_down_pc_nax32")];
                 [e setBuffer:moeMidI8 offset:0 atIndex:0]; [e setBuffer:moeMidMeta offset:0 atIndex:1];
                 [e setBuffer:wDn.buf offset:wDn.off atIndex:2]; [e setBuffer:scDn.buf offset:scDn.off atIndex:3];
                 [e setBuffer:tileExp offset:0 atIndex:4]; [e setBuffer:tileBase offset:0 atIndex:5];
                 [e setBuffer:bktProb offset:0 atIndex:6]; [e setBuffer:slotOut offset:0 atIndex:7];
                 [e dispatchThreadgroups:MTLSizeMake(20, maxT, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 barrier(e);
-                dispatch1D(e, "pf_moe_scatter_inject", (M*2560u+255u)/256u, 256, {slotOut, slotToRow, sharedGate, moe, h, inj}, &M, 4);
+                if (deferMoEInject) {
+                    dispatch1D(e, "pf_moe_scatter_only", (M*2560u+255u)/256u, 256, {slotOut, slotToRow, sharedGate, moe}, &M, 4);
+                } else {
+                    dispatch1D(e, "pf_moe_scatter_inject", (M*2560u+255u)/256u, 256, {slotOut, slotToRow, sharedGate, moe, h, inj}, &M, 4);
+                }
                 barrier(e);
             }
             return;
@@ -516,7 +534,14 @@ struct PrefillEngine {
             require(e != nil, "Cannot create Metal prefill encoder");
             dispatch1D(e, "pf_embed", (M*10240u+255u)/256u, 256, {table, h, tokBuf}, &M, 4);
             barrier(e);
-            for (auto &l : layers) encodeLayer(e, *l, pos0, M, Mpad, tapBuf);
+            bool prevDef = false;
+            for (size_t li = 0; li < layers.size(); ++li) {
+                const auto &l = *layers[li];
+                bool canDefer = (M > 8u && l.q8Mode == 3 && l.expBits[0] == 8u && l.expBits[1] == 8u
+                                 && li + 1 < layers.size() && layers[li + 1]->index != 1 && layers[li + 1]->q8Mode == 3);
+                encodeLayer(e, l, pos0, M, Mpad, tapBuf, nullptr, 0, 0, prevDef, canDefer);
+                prevDef = canDefer;
+            }
             [e endEncoding];
             auto blit = [cb blitCommandEncoder];
             [blit copyFromBuffer:h sourceOffset:size_t(M-1u)*10240u*4u

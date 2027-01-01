@@ -247,6 +247,10 @@ struct Weights {
             require(index.emplace(key.UTF8String, Entry{p, items[key], 8 + size_t(n), size_t(fsz)}).second, "Duplicate tensor");
         }
     }
+    NSString *dtypeOf(const std::string &name) const {
+        require(index.contains(name), "Missing tensor: " + name);
+        return index.at(name).desc[@"dtype"];
+    }
     Span locate(const std::string &name, NSArray *shape, NSString *type) {
         require(index.contains(name), "Missing tensor: " + name);
         const auto &[path, d, base, fsz] = index.at(name);
