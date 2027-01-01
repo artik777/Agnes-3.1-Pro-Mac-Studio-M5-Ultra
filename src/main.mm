@@ -1,6 +1,7 @@
 #include "layer.hpp"
 #include "ngram.hpp"
 #include "prefill.hpp"
+#include "dflash2.hpp"
 #include <algorithm>
 #include <charconv>
 #include <chrono>
@@ -53,12 +54,15 @@ struct Decoder {
     Ref table;
     std::unique_ptr<NGram> ple;
     std::unique_ptr<PrefillEngine> prefiller;
+    std::unique_ptr<DFlash2> drafter;
     std::vector<std::unique_ptr<DecoderLayer>> layers;
     bool useBatchPrefill = true;
+    int q8ModeVal = 0;
     unsigned pos=0;
     size_t bodySize=0, logitsEnd=0, argmaxEnd=0;
 
-    Decoder(const char *dir,unsigned depth,unsigned ctx=4096,int q8Mode=0) : maxCtx(ctx), ws(gpu,ctx) {
+    Decoder(const char *dir,unsigned depth,unsigned ctx=4096,int q8Mode=0,const char *drafterPath=nullptr)
+        : maxCtx(ctx), ws(gpu,ctx), q8ModeVal(q8Mode) {
         require(ctx>=64 && ctx<=65536,"Context limit must be 64..65536");
         if (const char *pf=getenv("AGNES_PREFILL")) useBatchPrefill = (std::string(pf) != "0");
         load(weights,dir,depth);
@@ -78,7 +82,10 @@ struct Decoder {
             argmaxEnd=gpu.program.size();
         }
         weights.releaseStaging();
-        if (useBatchPrefill) prefiller = std::make_unique<PrefillEngine>(gpu, weights);
+        if (useBatchPrefill || (drafterPath && *drafterPath))
+            prefiller = std::make_unique<PrefillEngine>(gpu, weights);
+        if (depth==56 && drafterPath && *drafterPath)
+            drafter = std::make_unique<DFlash2>(gpu, drafterPath, layers);
         // Slabs now hold the dense/expert weights. Retain only N-gram index entries.
         std::erase_if(weights.index,[](const auto &entry){return entry.first.find(".ngram_embedding.")==std::string::npos;});
     }
@@ -101,19 +108,83 @@ struct Decoder {
         size_t j=0;
         while (j<ids.size()) {
             size_t rem=ids.size()-j;
-            if (prefiller && rem>=4 && pos+4<=2051) {
+            if (prefiller && (drafter || rem>=4) && pos<2051) {
                 unsigned chunk=unsigned(std::min<size_t>({rem, PrefillEngine::MaxM, 2051u-pos}));
                 bool last=(j+chunk==ids.size());
                 size_t hs=0, he=0;
                 if (last && head==HeadMode::Logits) { hs=bodySize; he=logitsEnd; }
                 else if (last && head==HeadMode::Argmax) { hs=logitsEnd; he=argmaxEnd; }
-                prefiller->runChunk(layers,ple.get(),table,h,ids.data()+j,chunk,pos,hs,he);
+                prefiller->runChunk(layers,ple.get(),table,h,ids.data()+j,chunk,pos,hs,he,
+                                    drafter ? drafter->taps : nil);
+                if (drafter) drafter->updateContext(pos, chunk);
                 pos+=chunk;
                 j+=chunk;
             } else {
                 step(ids[j],j+1==ids.size() ? head : HeadMode::None);
                 ++j;
             }
+        }
+    }
+    // Speculative decode loop using DFlash-2 (block_size=8) with exact lossless rollback.
+    template<class Emit>
+    void generateSpeculative(unsigned limit, Emit emit, bool logStats) {
+        unsigned anchor = argmaxToken();
+        unsigned emitted = 1;
+        emit(anchor);
+        if (anchor==248044 || anchor==248046 || emitted>=limit) return;
+        double draftUs=0, verifyUs=0;
+        unsigned steps=0, totalAccepted=0;
+        auto t0=std::chrono::steady_clock::now();
+        bool q8Head = (q8ModeVal == 1);
+        while (emitted < limit) {
+            if (pos + 8u > 2051u || limit - emitted <= 1u) {
+                step(anchor, HeadMode::Argmax);
+                anchor = argmaxToken();
+                emit(anchor);
+                ++emitted;
+                if (anchor==248044 || anchor==248046) break;
+                continue;
+            }
+            uint32_t draft7[7], targetNext[8];
+            draftUs += drafter->draft(table, weights, q8Head, anchor, pos, draft7);
+            unsigned block[8] = {anchor, draft7[0], draft7[1], draft7[2], draft7[3], draft7[4], draft7[5], draft7[6]};
+            unsigned savedPrev = ple->prev, savedPrev2 = ple->prev2;
+            verifyUs += prefiller->verifyBlock(layers, ple.get(), table, drafter->vs, drafter->taps,
+                                               block, 8u, pos, targetNext);
+            unsigned k = 0;
+            while (k < 7u && targetNext[k] == draft7[k]) ++k;
+            unsigned accepted = k + 1u; // 1..8 tokens!
+            drafter->updateContext(pos, accepted);
+            if (accepted < 8u) {
+                prefiller->rollback(layers, drafter->vs, pos, accepted);
+                ple->prev = savedPrev; ple->prev2 = savedPrev2;
+                for (unsigned m = 0; m < accepted; ++m) {
+                    ple->prev2 = (block[m] == NGram::eos) ? NGram::eos : ple->prev;
+                    ple->prev = block[m];
+                }
+            }
+            pos += accepted;
+            ++steps;
+            totalAccepted += accepted;
+            bool stopped = false;
+            for (unsigned m = 0; m < k && emitted < limit; ++m) {
+                unsigned tok = draft7[m];
+                emit(tok); ++emitted;
+                if (tok==248044 || tok==248046) { stopped=true; break; }
+            }
+            if (!stopped && emitted < limit) {
+                anchor = targetNext[k];
+                emit(anchor); ++emitted;
+                if (anchor==248044 || anchor==248046) stopped=true;
+            }
+            if (stopped) break;
+        }
+        double wallSec = std::chrono::duration<double>(std::chrono::steady_clock::now()-t0).count();
+        if (logStats && steps) {
+            std::cerr<<"[agnes_metal DFlash-2] gen="<<(emitted-1)<<" tok in "<<(wallSec*1e3)<<"ms ("
+                     <<((emitted-1)/wallSec)<<" tok/s) | steps="<<steps
+                     <<" accept="<<(double(totalAccepted)/steps)<<" tok/step"
+                     <<" | draft="<<(draftUs/steps)/1e3<<"ms verify="<<(verifyUs/steps)/1e3<<"ms\n";
         }
     }
     unsigned argmaxToken() const {
@@ -174,6 +245,7 @@ int main(int argc,char **argv) {
             unsigned ctx=4096;
             if (const char *env=getenv("AGNES_CTX")) ctx=parse(env,65536);
             int q8Dense = getenv("AGNES_Q8_DENSE") ? int(parse(getenv("AGNES_Q8_DENSE"),2)) : 0;
+            const char *drafterPath = getenv("AGNES_DRAFTER");
             std::string mode=argv[2];
             if (mode=="eval" || mode=="hidden") {
                 bool full=mode=="eval";
@@ -194,7 +266,7 @@ int main(int argc,char **argv) {
                 return 0;
             }
             if (mode=="worker") {
-                Decoder d(argv[1],56,ctx,q8Dense);
+                Decoder d(argv[1],56,ctx,q8Dense,drafterPath);
                 std::cout<<"READY"<<std::endl;
                 std::string line;
                 while (std::getline(std::cin,line)) {
@@ -217,12 +289,16 @@ int main(int argc,char **argv) {
                     double ttftMs=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-pt0).count();
                     unsigned gen=0;
                     auto dt0=std::chrono::steady_clock::now();
-                    for (unsigned i=0;i<limit;++i) {
-                        unsigned id=d.argmaxToken();
-                        std::cout<<"TOK "<<id<<std::endl;
-                        ++gen;
-                        if (id==248044 || id==248046 || i+1==limit) break;
-                        d.step(id,Decoder::HeadMode::Argmax);
+                    if (d.drafter) {
+                        d.generateSpeculative(limit, [&](unsigned id){ std::cout<<"TOK "<<id<<std::endl; ++gen; }, false);
+                    } else {
+                        for (unsigned i=0;i<limit;++i) {
+                            unsigned id=d.argmaxToken();
+                            std::cout<<"TOK "<<id<<std::endl;
+                            ++gen;
+                            if (id==248044 || id==248046 || i+1==limit) break;
+                            d.step(id,Decoder::HeadMode::Argmax);
+                        }
                     }
                     double decSec=std::chrono::duration<double>(std::chrono::steady_clock::now()-dt0).count();
                     double tps=(gen>1 && decSec>0) ? (gen-1)/decSec : 0.0;
@@ -287,7 +363,7 @@ int main(int argc,char **argv) {
             std::vector<unsigned> tokens;
             for (int i=start;i<argc;++i) tokens.push_back(parse(argv[i],248319));
             require(tokens.size()+limit-1<=ctx,"Context exceeds configured limit");
-            Decoder d(argv[1],depth,ctx,q8Dense);
+            Decoder d(argv[1],depth,ctx,q8Dense,mode=="generate" ? drafterPath : nullptr);
             if (full) {
                 bool isLogits = (mode=="logits");
                 auto pfT0=std::chrono::steady_clock::now();
@@ -296,6 +372,8 @@ int main(int argc,char **argv) {
                 if (!isLogits) std::cerr<<"[agnes_metal] prefill="<<tokens.size()<<" tok in "<<pfMs<<"ms ("<<(1e3*tokens.size()/pfMs)<<" tok/s)\n";
                 if (isLogits) {
                     d.writeVector(d.scores);
+                } else if (d.drafter) {
+                    d.generateSpeculative(limit, [&](unsigned id){ std::cout<<id<<std::endl; }, true);
                 } else {
                     double genGpuUs=0, genNgUs=0, genEncUs=0, genWaitUs=0, genWallUs=0;
                     unsigned genSteps=0;

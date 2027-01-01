@@ -5,6 +5,14 @@
 #include <vector>
 
 namespace agnes {
+struct VerifyState {
+    struct DeltaSave { Buffer stateSnap, histSnap, qkv, a, b; };
+    struct GlobalSave { Buffer idxRawSnap, idxQk; };
+    std::vector<DeltaSave> delta;
+    std::vector<GlobalSave> global;
+    Buffer pleSnap = nil, pleNorm = nil;
+};
+
 // Batched Metal 4 NAX prefill (chunks of M <= 64 tokens) sharing exact weights & state
 // with DecoderLayer. Zero weight duplication (~24 MB scratch workspace only).
 struct PrefillEngine {
@@ -14,19 +22,24 @@ struct PrefillEngine {
     Buffer h, norm, low, mix, inj, x, aBf16, pleEmb;
     Buffer qkv, z, a, b, qg, k, v, idxQk, recurrent, attn;
     Buffer logits, ids, probs, gate, up, sharedGate, mid, moe, tokBuf;
+    Buffer lmOut, argmaxIds;
+    Buffer uniqIds, uniqMask, uniqSlots, uniqProbs, numUniq;
 
     PrefillEngine(Metal &m, Weights &w)
         : gpu(m), weights(w),
           h(m.floats(MaxM*10240)), norm(m.floats(MaxM*10240)), low(m.floats(MaxM*320)),
           mix(m.floats(MaxM*10240)), inj(m.floats(MaxM*4)), x(m.floats(MaxM*2560)),
-          aBf16([m.device newBufferWithLength:MaxM*10240*2 options:MTLResourceStorageModeShared]),
+          aBf16([m.device newBufferWithLength:MaxM*12800*2 options:MTLResourceStorageModeShared]),
           pleEmb(m.floats(MaxM*2560)),
           qkv(m.floats(MaxM*10240)), z(m.floats(MaxM*6144)), a(m.floats(MaxM*48)), b(m.floats(MaxM*48)),
           qg(m.floats(MaxM*12288)), k(m.floats(MaxM*512)), v(m.floats(MaxM*512)),
           idxQk(m.floats(MaxM*640)), recurrent(m.floats(MaxM*6144)), attn(m.floats(MaxM*2560)),
           logits(m.floats(MaxM*512)), ids(m.floats(MaxM*10)), probs(m.floats(MaxM*10)),
           gate(m.floats(MaxM*640)), up(m.floats(MaxM*640)), sharedGate(m.floats(MaxM)),
-          mid(m.floats(MaxM*6400)), moe(m.floats(MaxM*2560)), tokBuf(m.floats(MaxM)) {
+          mid(m.floats(MaxM*6400)), moe(m.floats(MaxM*2560)), tokBuf(m.floats(MaxM)),
+          lmOut(m.floats(8*248320)), argmaxIds(m.floats(8)),
+          uniqIds(m.floats(80)), uniqMask(m.floats(80)), uniqSlots(m.floats(80*8)),
+          uniqProbs(m.floats(80*8)), numUniq(m.floats(1)) {
         require(aBf16 != nil, "Prefill aBf16 allocation failed");
         gpu.loadLibrary(@"shaders/prefill_engine.metal");
     }
@@ -43,13 +56,25 @@ struct PrefillEngine {
     }
 
     void toBf16(Encoder e, Buffer src, unsigned M, unsigned K, unsigned Mpad) {
+        if (M <= 8u) return; // Small-M path uses zero-barrier FP32 register-GEMM directly!
         uint32_t mkp[3] = {M, K, Mpad};
         dispatch1D(e, "pf_f32_to_bf16", (Mpad*K+255u)/256u, 256, {src, aBf16}, mkp, 12);
         barrier(e);
     }
 
     void gemm(Encoder e, const std::string &fullKey, unsigned M, unsigned N, unsigned K,
-              unsigned Mpad, Buffer out, bool useQ8) {
+              unsigned Mpad, Buffer inF32, Buffer out, bool useQ8) {
+        if (M <= 8u) {
+            uint32_t mnk[3] = {M, N, K};
+            if (useQ8) {
+                auto [q, sb] = weights.q8Refs.at(fullKey);
+                dispatch1D(e, "pf_q8_gemm_m", (N+3u)/4u, 128, {q, sb, inF32, out}, mnk, 12);
+            } else {
+                Ref w = weights.refs.at(fullKey);
+                dispatch1D(e, "pf_bf16_gemm_m", (N+3u)/4u, 128, {w, inF32, out}, mnk, 12);
+            }
+            return;
+        }
         bool big = M > 16u;
         unsigned bm = big ? 64u : 16u;
         uint32_t mnkp[4] = {M, N, K, Mpad};
@@ -79,25 +104,26 @@ struct PrefillEngine {
         dispatch1D(e, "pf_hc_norm", 4u * M, 256, {h, nw, norm});
         barrier(e);
         toBf16(e, norm, M, 10240, Mpad);
-        gemm(e, l.prefix + p + "input_mix_weight_down.weight", M, 320, 10240, Mpad, low, q8);
-        gemm(e, l.prefix + p + "block_inject_weight.weight", M, 4, 10240, Mpad, inj, false);
+        gemm(e, l.prefix + p + "input_mix_weight_down.weight", M, 320, 10240, Mpad, norm, low, q8);
+        gemm(e, l.prefix + p + "block_inject_weight.weight", M, 4, 10240, Mpad, norm, inj, false);
         barrier(e);
         uint32_t nlow = M * 320u;
         dispatch1D(e, "pf_hc_act", (nlow+255u)/256u, 256, {low}, &nlow, 4);
         barrier(e);
         toBf16(e, low, M, 320, Mpad);
-        gemm(e, l.prefix + p + "input_mix_weight_up.weight", M, 10240, 320, Mpad, mix, q8);
+        gemm(e, l.prefix + p + "input_mix_weight_up.weight", M, 10240, 320, Mpad, low, mix, q8);
         barrier(e);
         dispatch1D(e, "pf_hc_mix", (M*2560u+255u)/256u, 256, {norm, mix, x}, &M, 4);
         barrier(e);
     }
 
-    void lexical(Encoder e, const DecoderLayer &l, unsigned pos0, unsigned M, unsigned Mpad) {
+    void lexical(Encoder e, const DecoderLayer &l, unsigned pos0, unsigned M, unsigned Mpad,
+                 VerifyState *vs=nullptr) {
         bool q8 = (l.q8Mode == 1);
         auto gain = [&](const char *n) { return weights.refs.at(l.prefix + "ple.norm_" + n + ".weight"); };
         toBf16(e, pleEmb, M, 2560, Mpad);
-        gemm(e, l.prefix + "ple.key_proj.weight", M, 10240, 2560, Mpad, mix, q8);
-        gemm(e, l.prefix + "ple.value_proj.weight", M, 2560, 2560, Mpad, x, q8);
+        gemm(e, l.prefix + "ple.key_proj.weight", M, 10240, 2560, Mpad, pleEmb, mix, q8);
+        gemm(e, l.prefix + "ple.value_proj.weight", M, 2560, 2560, Mpad, pleEmb, x, q8);
         dispatch1D(e, "pf_hc_norm", 4u * M, 256, {h, gain("query"), qkv});
         barrier(e);
         dispatch1D(e, "pf_hc_norm", 4u * M, 256, {mix, gain("key"), norm});
@@ -109,52 +135,70 @@ struct PrefillEngine {
         Ref taps = weights.refs.at(l.prefix + "ple.conv1d.weight");
         uint32_t pm[2] = {pos0, M};
         dispatch1D(e, "pf_ple_add", (10240u+255u)/256u, 256, {h, mix, norm, taps, l.pleHistory}, pm, 8);
+        if (vs && vs->pleNorm) {
+            dispatch1D(e, "pf_hc_norm", 4u * M, 256, {mix, gain("conv"), vs->pleNorm});
+        }
         barrier(e);
     }
 
-    void encodeLayer(Encoder e, const DecoderLayer &l, unsigned pos0, unsigned M, unsigned Mpad) {
-        if (l.index == 1) lexical(e, l, pos0, M, Mpad);
+    void encodeLayer(Encoder e, const DecoderLayer &l, unsigned pos0, unsigned M, unsigned Mpad,
+                     Buffer tapBuf=nil, VerifyState *vs=nullptr, unsigned deltaIdx=0, unsigned globalIdx=0) {
+        if (tapBuf) {
+            static constexpr unsigned tapLayers[5] = {5, 15, 33, 43, 53};
+            for (unsigned ti = 0; ti < 5u; ++ti) {
+                if (l.index == tapLayers[ti]) {
+                    uint32_t mt[2] = {M, ti};
+                    dispatch1D(e, "df_capture_tap", (M*2560u+255u)/256u, 256, {h, tapBuf}, mt, 8);
+                    break;
+                }
+            }
+        }
+        if (l.index == 1) lexical(e, l, pos0, M, Mpad, vs);
         hyper(e, l, "attn_hyper_connection.", M, Mpad);
         toBf16(e, x, M, 2560, Mpad);
         if (l.global) {
             bool q8 = (l.q8Mode > 0), q8kv = (l.q8Mode == 1);
-            gemm(e, l.prefix + "self_attn.q_proj.weight", M, 12288, 2560, Mpad, qg, q8);
-            gemm(e, l.prefix + "self_attn.k_proj.weight", M, 512, 2560, Mpad, k, q8kv);
-            gemm(e, l.prefix + "self_attn.v_proj.weight", M, 512, 2560, Mpad, v, q8kv);
-            gemm(e, l.prefix + "self_attn.indexer.index_qk_proj.weight", M, 640, 2560, Mpad, idxQk, false);
+            Buffer iqkOut = (vs ? vs->global[globalIdx].idxQk : idxQk);
+            gemm(e, l.prefix + "self_attn.q_proj.weight", M, 12288, 2560, Mpad, x, qg, q8);
+            gemm(e, l.prefix + "self_attn.k_proj.weight", M, 512, 2560, Mpad, x, k, q8kv);
+            gemm(e, l.prefix + "self_attn.v_proj.weight", M, 512, 2560, Mpad, x, v, q8kv);
+            gemm(e, l.prefix + "self_attn.indexer.index_qk_proj.weight", M, 640, 2560, Mpad, x, iqkOut, false);
             barrier(e);
             Ref qw = weights.refs.at(l.prefix + "self_attn.q_norm.weight");
             Ref kw = weights.refs.at(l.prefix + "self_attn.k_norm.weight");
             Ref ikw = weights.refs.at(l.prefix + "self_attn.indexer.k_layernorm.weight");
             uint32_t pm[2] = {pos0, M};
             dispatch1D(e, "pf_global_qk", (M*26u+7u)/8u, 256, {qg, k, v, qw, kw, l.keys, l.values}, pm, 8);
-            dispatch1D(e, "pf_indexer_k", 1, 32, {idxQk, ikw, l.idxRaw, l.idxBlocks}, pm, 8);
+            dispatch1D(e, "pf_indexer_k", 1, 32, {iqkOut, ikw, l.idxRaw, l.idxBlocks}, pm, 8);
             barrier(e);
             dispatch1D(e, "pf_global_attn", 24u * M, 256, {qg, l.keys, l.values, recurrent}, pm, 8);
             barrier(e);
             toBf16(e, recurrent, M, 6144, Mpad);
-            gemm(e, l.prefix + "self_attn.o_proj.weight", M, 2560, 6144, Mpad, attn, q8);
+            gemm(e, l.prefix + "self_attn.o_proj.weight", M, 2560, 6144, Mpad, recurrent, attn, q8);
             barrier(e);
         } else {
             bool q8 = (l.q8Mode > 0);
             const std::string p = l.prefix + "linear_attn.";
-            gemm(e, p + "in_proj_qkv.weight", M, 10240, 2560, Mpad, qkv, q8);
-            gemm(e, p + "in_proj_z.weight", M, 6144, 2560, Mpad, z, q8);
-            gemm(e, p + "in_proj_a.weight", M, 48, 2560, Mpad, a, false);
-            gemm(e, p + "in_proj_b.weight", M, 48, 2560, Mpad, b, false);
+            Buffer qkvOut = (vs ? vs->delta[deltaIdx].qkv : qkv);
+            Buffer aOut = (vs ? vs->delta[deltaIdx].a : a);
+            Buffer bOut = (vs ? vs->delta[deltaIdx].b : b);
+            gemm(e, p + "in_proj_qkv.weight", M, 10240, 2560, Mpad, x, qkvOut, q8);
+            gemm(e, p + "in_proj_z.weight", M, 6144, 2560, Mpad, x, z, q8);
+            gemm(e, p + "in_proj_a.weight", M, 48, 2560, Mpad, x, aOut, false);
+            gemm(e, p + "in_proj_b.weight", M, 48, 2560, Mpad, x, bOut, false);
             barrier(e);
             Ref taps = weights.refs.at(p + "conv1d.weight");
             Ref alog = weights.refs.at(p + "A_log");
             Ref bias = weights.refs.at(p + "dt_bias");
             Ref gain = weights.refs.at(p + "norm.weight");
-            dispatch1D(e, "pf_conv", (10240u+255u)/256u, 256, {qkv, l.history, taps}, &M, 4);
+            dispatch1D(e, "pf_conv", (10240u+255u)/256u, 256, {qkvOut, qkv, l.history, taps}, &M, 4);
             barrier(e);
-            dispatch1D(e, "pf_delta", 6144u/8u, 256, {qkv, a, b, alog, bias, l.state, recurrent}, &M, 4);
+            dispatch1D(e, "pf_delta", 6144u/8u, 256, {qkv, aOut, bOut, alog, bias, l.state, recurrent}, &M, 4);
             barrier(e);
             dispatch1D(e, "pf_gated_norm", (M*48u+7u)/8u, 256, {recurrent, z, gain}, &M, 4);
             barrier(e);
             toBf16(e, recurrent, M, 6144, Mpad);
-            gemm(e, p + "out_proj.weight", M, 2560, 6144, Mpad, attn, q8);
+            gemm(e, p + "out_proj.weight", M, 2560, 6144, Mpad, recurrent, attn, q8);
             barrier(e);
         }
         dispatch1D(e, "pf_inject", (M*10240u+255u)/256u, 256, {h, attn, inj}, &M, 4);
@@ -163,35 +207,47 @@ struct PrefillEngine {
         hyper(e, l, "mlp_hyper_connection.", M, Mpad);
         toBf16(e, x, M, 2560, Mpad);
         bool q8 = (l.q8Mode > 0);
-        gemm(e, l.prefix + "mlp.gate.weight", M, 512, 2560, Mpad, logits, false);
-        gemm(e, l.prefix + "mlp.shared_expert_gate.weight", M, 1, 2560, Mpad, sharedGate, false);
-        gemm(e, l.prefix + "mlp.shared_expert.gate_proj.weight", M, 640, 2560, Mpad, gate, q8);
-        gemm(e, l.prefix + "mlp.shared_expert.up_proj.weight", M, 640, 2560, Mpad, up, q8);
+        gemm(e, l.prefix + "mlp.gate.weight", M, 512, 2560, Mpad, x, logits, false);
+        gemm(e, l.prefix + "mlp.shared_expert_gate.weight", M, 1, 2560, Mpad, x, sharedGate, false);
+        gemm(e, l.prefix + "mlp.shared_expert.gate_proj.weight", M, 640, 2560, Mpad, x, gate, q8);
+        gemm(e, l.prefix + "mlp.shared_expert.up_proj.weight", M, 640, 2560, Mpad, x, up, q8);
         barrier(e);
         uint32_t ngate = M * 640u;
         dispatch1D(e, "pf_route", (M+7u)/8u, 256, {logits, ids, probs}, &M, 4);
         dispatch1D(e, "pf_swiglu", (ngate+255u)/256u, 256, {gate, up}, &ngate, 4);
         barrier(e);
         toBf16(e, gate, M, 640, Mpad);
-        gemm(e, l.prefix + "mlp.shared_expert.down_proj.weight", M, 2560, 640, Mpad, moe, q8);
         std::string ep = l.prefix + "mlp.experts.";
         Ref wUp = weights.refs.at(ep + "gate_up_proj");
         Ref sbUp = weights.refs.at(ep + "gate_up_proj.__sb");
-        std::string nUp = "pf_expert_up"s + std::to_string(l.expBits[0]) + (l.expFp16[0] ? "half" : "bfloat");
-        dispatch1D(e, nUp.c_str(), (M*6400u+7u)/8u, 256, {wUp, sbUp, ids, x, mid}, &M, 4);
-        barrier(e);
         Ref wDn = weights.refs.at(ep + "down_proj");
         Ref sbDn = weights.refs.at(ep + "down_proj.__sb");
-        std::string nDn = "pf_expert_down"s + std::to_string(l.expBits[1]) + (l.expFp16[1] ? "half" : "bfloat");
-        dispatch1D(e, nDn.c_str(), (M*2560u+3u)/4u, 128, {wDn, sbDn, ids, probs, mid, sharedGate, moe, h, inj}, &M, 4);
-        barrier(e);
+        if (M <= 8u) {
+            dispatch1D(e, "pf_moe_group", 1, 32, {ids, probs, uniqIds, uniqMask, uniqSlots, uniqProbs, numUniq}, &M, 4);
+            gemm(e, l.prefix + "mlp.shared_expert.down_proj.weight", M, 2560, 640, Mpad, gate, moe, q8);
+            barrier(e);
+            std::string nUp = "pf_expert_up_grp"s + std::to_string(l.expBits[0]) + (l.expFp16[0] ? "half" : "bfloat");
+            dispatch1D(e, nUp.c_str(), (80u*640u)/4u, 128, {wUp, sbUp, uniqIds, uniqMask, uniqSlots, x, mid});
+            barrier(e);
+            std::string nDn = "pf_expert_down_grp"s + std::to_string(l.expBits[1]) + (l.expFp16[1] ? "half" : "bfloat");
+            dispatch1D(e, nDn.c_str(), 2560u/4u, 128, {wDn, sbDn, uniqIds, uniqMask, uniqSlots, uniqProbs, numUniq, mid, sharedGate, moe, h, inj}, &M, 4);
+            barrier(e);
+        } else {
+            gemm(e, l.prefix + "mlp.shared_expert.down_proj.weight", M, 2560, 640, Mpad, gate, moe, q8);
+            std::string nUp = "pf_expert_up"s + std::to_string(l.expBits[0]) + (l.expFp16[0] ? "half" : "bfloat");
+            dispatch1D(e, nUp.c_str(), (M*6400u+7u)/8u, 256, {wUp, sbUp, ids, x, mid}, &M, 4);
+            barrier(e);
+            std::string nDn = "pf_expert_down"s + std::to_string(l.expBits[1]) + (l.expFp16[1] ? "half" : "bfloat");
+            dispatch1D(e, nDn.c_str(), (M*2560u+3u)/4u, 128, {wDn, sbDn, ids, probs, mid, sharedGate, moe, h, inj}, &M, 4);
+            barrier(e);
+        }
     }
 
     // Run a chunk of 1..64 tokens at pos0, copying the final token's residual into dstH.
     double runChunk(const std::vector<std::unique_ptr<DecoderLayer>> &layers,
                     NGram *ple, Ref table, Buffer dstH,
                     const unsigned *tokens, unsigned M, unsigned pos0,
-                    size_t headStart=0, size_t headEnd=0) {
+                    size_t headStart=0, size_t headEnd=0, Buffer tapBuf=nil) {
         require(M >= 1 && M <= MaxM && pos0 + M <= 2051, "Prefill chunk out of dense bounds");
         if (ple) ple->lookupBatch(tokens, M, pleEmb);
         memcpy(tokBuf.contents, tokens, M * 4u);
@@ -202,9 +258,8 @@ struct PrefillEngine {
             require(e != nil, "Cannot create Metal prefill encoder");
             dispatch1D(e, "pf_embed", (M*10240u+255u)/256u, 256, {table, h, tokBuf}, &M, 4);
             barrier(e);
-            for (auto &l : layers) encodeLayer(e, *l, pos0, M, Mpad);
+            for (auto &l : layers) encodeLayer(e, *l, pos0, M, Mpad, tapBuf);
             [e endEncoding];
-            // Copy final token's 4-stream residual into decode h buffer for LM head / hidden output.
             auto blit = [cb blitCommandEncoder];
             [blit copyFromBuffer:h sourceOffset:size_t(M-1u)*10240u*4u
                         toBuffer:dstH destinationOffset:0 size:10240u*4u];
@@ -218,6 +273,124 @@ struct PrefillEngine {
             [cb waitUntilCompleted];
             if (cb.error) throw std::runtime_error(cb.error.localizedDescription.UTF8String);
             return (cb.GPUEndTime - cb.GPUStartTime) * 1e6;
+        }
+    }
+
+    // Verify a block of M=8 speculative tokens, capturing target taps & computing argmax for ALL M rows.
+    // Snapshots persistent recurrent/conv/PLE/indexer state before execution for lossless rollback.
+    double verifyBlock(const std::vector<std::unique_ptr<DecoderLayer>> &layers,
+                       NGram *ple, Ref table, VerifyState &vs, Buffer tapBuf,
+                       const unsigned *tokens, unsigned M, unsigned pos0, uint32_t *outArgmax) {
+        require(M >= 1 && M <= 8 && pos0 + M <= 2051, "Verify block out of dense bounds");
+        if (ple) ple->lookupBatch(tokens, M, pleEmb);
+        memcpy(tokBuf.contents, tokens, M * 4u);
+        unsigned Mpad = 16u;
+        bool q8Head = (layers.back()->q8Mode == 1);
+        @autoreleasepool {
+            auto cb = [gpu.queue commandBuffer];
+            // 1. Snapshot persistent states (~138 MB GPU blit, ~0.15 ms)
+            auto bsnap = [cb blitCommandEncoder];
+            unsigned di = 0, gi = 0;
+            for (auto &l : layers) {
+                if (l->index == 1 && l->pleHistory)
+                    [bsnap copyFromBuffer:l->pleHistory sourceOffset:0 toBuffer:vs.pleSnap destinationOffset:0 size:l->pleHistory.length];
+                if (l->global) {
+                    [bsnap copyFromBuffer:l->idxRaw sourceOffset:0 toBuffer:vs.global[gi].idxRawSnap destinationOffset:0 size:l->idxRaw.length];
+                    ++gi;
+                } else {
+                    [bsnap copyFromBuffer:l->state sourceOffset:0 toBuffer:vs.delta[di].stateSnap destinationOffset:0 size:l->state.length];
+                    [bsnap copyFromBuffer:l->history sourceOffset:0 toBuffer:vs.delta[di].histSnap destinationOffset:0 size:l->history.length];
+                    ++di;
+                }
+            }
+            [bsnap endEncoding];
+
+            // 2. Run all 56 layers on M=8 tokens + final hyper_connection_mixer + LM head argmax for all M rows
+            auto e = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+            dispatch1D(e, "pf_embed", (M*10240u+255u)/256u, 256, {table, h, tokBuf}, &M, 4);
+            barrier(e);
+            di = 0; gi = 0;
+            for (auto &l : layers) {
+                encodeLayer(e, *l, pos0, M, Mpad, tapBuf, &vs, di, gi);
+                if (l->global) ++gi; else ++di;
+            }
+            // Final hyper_connection_mixer for all M rows
+            std::string fp = "model.language_model.hyper_connection_mixer.";
+            Ref fgain = weights.refs.at(fp + "hc_norm.weight");
+            dispatch1D(e, "pf_hc_norm", 4u * M, 256, {h, fgain, norm});
+            barrier(e);
+            toBf16(e, norm, M, 10240, Mpad);
+            gemm(e, fp + "input_mix_weight_down.weight", M, 320, 10240, Mpad, norm, low, q8Head);
+            barrier(e);
+            uint32_t nlow = M * 320u;
+            dispatch1D(e, "pf_hc_act", (nlow+255u)/256u, 256, {low}, &nlow, 4);
+            barrier(e);
+            toBf16(e, low, M, 320, Mpad);
+            gemm(e, fp + "input_mix_weight_up.weight", M, 10240, 320, Mpad, low, mix, q8Head);
+            barrier(e);
+            dispatch1D(e, "pf_hc_mix", (M*2560u+255u)/256u, 256, {norm, mix, x}, &M, 4);
+            barrier(e);
+            toBf16(e, x, M, 2560, Mpad);
+            gemm(e, "lm_head.weight", M, 248320, 2560, Mpad, x, lmOut, q8Head);
+            barrier(e);
+            uint32_t vocab = 248320u;
+            dispatch1D(e, "df_argmax_rows", M, 256, {lmOut, argmaxIds}, &vocab, 4);
+            [e endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            if (cb.error) throw std::runtime_error(cb.error.localizedDescription.UTF8String);
+            memcpy(outArgmax, argmaxIds.contents, M * 4u);
+            return (cb.GPUEndTime - cb.GPUStartTime) * 1e6;
+        }
+    }
+
+    // Exact lossless rollback to `accepted` tokens (1..M-1) without recomputing any GEMM/MoE.
+    void rollback(const std::vector<std::unique_ptr<DecoderLayer>> &layers,
+                  VerifyState &vs, unsigned pos0, unsigned accepted) {
+        @autoreleasepool {
+            auto cb = [gpu.queue commandBuffer];
+            auto br = [cb blitCommandEncoder];
+            unsigned di = 0, gi = 0;
+            for (auto &l : layers) {
+                if (l->index == 1 && l->pleHistory)
+                    [br copyFromBuffer:vs.pleSnap sourceOffset:0 toBuffer:l->pleHistory destinationOffset:0 size:l->pleHistory.length];
+                if (l->global) {
+                    [br copyFromBuffer:vs.global[gi].idxRawSnap sourceOffset:0 toBuffer:l->idxRaw destinationOffset:0 size:l->idxRaw.length];
+                    ++gi;
+                } else {
+                    [br copyFromBuffer:vs.delta[di].stateSnap sourceOffset:0 toBuffer:l->state destinationOffset:0 size:l->state.length];
+                    [br copyFromBuffer:vs.delta[di].histSnap sourceOffset:0 toBuffer:l->history destinationOffset:0 size:l->history.length];
+                    ++di;
+                }
+            }
+            [br endEncoding];
+            auto e = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+            di = 0; gi = 0;
+            uint32_t pm[2] = {pos0, accepted};
+            for (auto &l : layers) {
+                if (l->index == 1 && l->pleHistory)
+                    dispatch1D(e, "pf_ple_ring_only", (10240u+255u)/256u, 256, {vs.pleNorm, l->pleHistory}, pm, 8);
+                if (l->global) {
+                    Ref ikw = weights.refs.at(l->prefix + "self_attn.indexer.k_layernorm.weight");
+                    dispatch1D(e, "pf_indexer_k", 1, 32, {vs.global[gi].idxQk, ikw, l->idxRaw, l->idxBlocks}, pm, 8);
+                    ++gi;
+                } else {
+                    const std::string p = l->prefix + "linear_attn.";
+                    Ref taps = weights.refs.at(p + "conv1d.weight");
+                    Ref alog = weights.refs.at(p + "A_log");
+                    Ref bias = weights.refs.at(p + "dt_bias");
+                    // Replay conv into qkv scratch then delta state for `accepted` tokens!
+                    dispatch1D(e, "pf_conv", (10240u+255u)/256u, 256, {vs.delta[di].qkv, qkv, l->history, taps}, &accepted, 4);
+                    barrier(e);
+                    dispatch1D(e, "pf_delta", 6144u/8u, 256, {qkv, vs.delta[di].a, vs.delta[di].b, alog, bias, l->state, recurrent}, &accepted, 4);
+                    barrier(e);
+                    ++di;
+                }
+            }
+            [e endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            if (cb.error) throw std::runtime_error(cb.error.localizedDescription.UTF8String);
         }
     }
 };

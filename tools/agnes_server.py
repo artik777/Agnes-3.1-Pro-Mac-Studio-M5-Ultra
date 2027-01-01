@@ -30,10 +30,12 @@ def format_chat(messages, enable_thinking=False):
 
 
 class Worker:
-    def __init__(self, weights, tokenizer_path, ctx, q8_dense):
+    def __init__(self, weights, tokenizer_path, ctx, q8_dense, drafter=None):
         self.tok = Tokenizer.from_file(str(tokenizer_path))
         self.lock = threading.Lock()
         env = dict(os.environ, AGNES_CTX=str(ctx), AGNES_Q8_DENSE=str(q8_dense))
+        if drafter:
+            env['AGNES_DRAFTER'] = str(drafter)
         self.proc = subprocess.Popen(
             [str(ROOT / 'build/agnes_metal'), str(weights), 'worker'],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1,
@@ -186,10 +188,11 @@ def main():
     cli.add_argument('--model-name', default='Agnes-3.1-Pro-DERISKED-E8-N8')
     cli.add_argument('--ctx', type=int, default=4096)
     cli.add_argument('--q8-dense', type=int, default=1, choices=(0, 1, 2))
+    cli.add_argument('--drafter', type=Path, default=None, help='optional DFlash-2 safetensors drafter')
     args = cli.parse_args()
     t0 = time.monotonic()
-    print(f'[agnes_server] Loading {args.weights} (ctx={args.ctx}, q8_dense={args.q8_dense})...', flush=True)
-    worker = Worker(args.weights, args.tokenizer, args.ctx, args.q8_dense)
+    print(f'[agnes_server] Loading {args.weights} (ctx={args.ctx}, q8_dense={args.q8_dense}, drafter={args.drafter})...', flush=True)
+    worker = Worker(args.weights, args.tokenizer, args.ctx, args.q8_dense, args.drafter)
     print(f'[agnes_server] Ready in {time.monotonic() - t0:.2f}s on http://{args.host}:{args.port}', flush=True)
     server = ThreadingHTTPServer((args.host, args.port), make_handler(worker, args.model_name))
     def shutdown(_signum, _frame):

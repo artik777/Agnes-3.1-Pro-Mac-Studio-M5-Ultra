@@ -9,7 +9,7 @@ all: build/agnes_metal
 build:
 	mkdir -p $@
 
-build/agnes_metal: src/main.mm src/metal.hpp src/layer.hpp src/ngram.hpp src/prefill.hpp | build
+build/agnes_metal: src/main.mm src/metal.hpp src/layer.hpp src/ngram.hpp src/prefill.hpp src/dflash2.hpp | build
 	$(CXX) $(FLAGS) $< -o $@
 
 build/nax: bench/nax.mm src/metal.hpp | build
