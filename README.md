@@ -1,6 +1,6 @@
 # Agnes 3.1 Pro · Mac Studio M5 Ultra
 
-Standalone C++20 / Objective-C++ / Metal 4.0 engine. **Release v1.0 (`E8-N8 RTN-FP16`): full 56-layer Agnes 3.1 Pro (`147B LM + 51.2B N-Gram = 198B total`) on Apple M5 Ultra — `32/32` Top-1 & `99.41%` Fidelity (`KL = 0.0059`) at `135 GiB` RAM (`0` swaps), `4,338 tok/s` WALL / `4,357 tok/s` GPU Warm 2K Prefill (`472 ms`, `0.53 ms` N-Gram I/O), `153.3 tok/s` JSON / `131.6 tok/s` Code / `79.0 tok/s` Prose with Adaptive Native DFlash-2 (`verify = 32.3 ms`, `draft = 2.87 ms`), `75.5–77.1 tok/s` standalone C=1 (`82–84 tok/s` GPU), and OpenAI-compatible server.**
+Standalone C++20 / Objective-C++ / Metal 4.0 engine. **Release v1.0 (`E8-N8 RTN-FP16`): full 56-layer Agnes 3.1 Pro (`147B LM + 51.2B N-Gram = 198B total`) on Apple M5 Ultra — `32/32` Top-1 & `99.41%` Fidelity (`KL = 0.0059`) at `135 GiB` RAM, `4,338 tok/s` WALL / `4,357 tok/s` GPU Warm 2K Prefill (`472 ms`, `0.53 ms` N-Gram I/O), `153.3 tok/s` JSON / `131.6 tok/s` Code / `79.0 tok/s` Prose with Adaptive Native DFlash-2 (`verify = 32.3 ms`, `draft = 2.87 ms`), `75.5–77.1 tok/s` standalone C=1 (`82–84 tok/s` GPU), and OpenAI-compatible server.**
 
 Pre-packed weights on Hugging Face: **[`artik777/Agnes-3.1-Pro-DERISKED-E8-N8-M5-Ultra`](https://huggingface.co/artik777/Agnes-3.1-Pro-DERISKED-E8-N8-M5-Ultra)** (`204.28 GiB`). No Python or MLX dependency in `agnes_metal`. Offline packing uses MLX; numerical tests use NumPy and MLX.
 
@@ -116,11 +116,11 @@ NPZ fields: `revision` (scalar string), `variant` (`BF16` for the reference, oth
 
 The loader streams non-N-gram GPU tensors directly into two contiguous `MTLResourceStorageModeShared` slab pools (`densePool` 2 GiB + `expertPool` 16 GiB, hard-capped at 175 GiB, pre-striped across both M5 Ultra dies via `touch_slab`) using `pread` + `F_NOCACHE`. Expert `.scales` and `.biases` are interleaved on load into coalesced 32-bit `Scale2` buffers. Dense Q8 weights are stored as centered signed `int8_t` with group-major `half2 {scale, bias_centered}` metadata (optimal for BOTH 1-token decode and hardware Metal 4 NAX `W8A8`). The ~55 GiB N-gram table stays file-backed and fetches 48 tiny spans per token (16 heads × `{q, scales, biases}`) concurrently via GCD `dispatch_apply(48)` in **`0.20–0.24 ms/tok`**.
 
-- `python3 tests/smoke.py mlx-e8-n8-37995d60`: **15.60 s** including load, **149.0 GiB** peak RSS (**0 swaps**), finite distinct outputs, bit-exact A/B/A reset parity across all 56 layers + 248,320-vocab LM head (`'The capital of France is'` -> `' Paris'`, `'The opposite of up is'` -> `' down'`).
-- **Baseline BF16-dense (`--q8-dense 0`, 12.89 GB active/tok):** `31.46 tok/s` (`149 GiB` RSS, `0` swaps).
+- `python3 tests/smoke.py mlx-e8-n8-37995d60`: **15.60 s** including load, **149.0 GiB** peak RSS (no memory pressure), finite distinct outputs, bit-exact A/B/A reset parity across all 56 layers + 248,320-vocab LM head (`'The capital of France is'` -> `' Paris'`, `'The opposite of up is'` -> `' down'`).
+- **Baseline BF16-dense (`--q8-dense 0`, 12.89 GB active/tok):** `31.46 tok/s` (`149 GiB` RSS).
 - **Wave 4 Q8-dense standalone C=1 (`--q8-dense 1`, 8.47 GB active/tok, on-load GPU LS1 BF16→Q8 G64 + fused GPU tile-argmax LM head + interleaved expert metadata):**
   - **`77.08 tok/s` real end-to-end C=1 decode** (`12.98 ms/tok` wall including LM head, 48-way parallel N-gram, and Python streaming; **`83.82 tok/s` / `11.93 ms/tok` GPU** — **`~710 GB/s`** sustained across all 56 layers + 248K LM head, **no drafter**!).
-  - **`135.0 GiB` peak RSS (`0` swaps)**, ~121 GiB RAM free.
+  - **`135.0 GiB` peak RSS**, ~121 GiB RAM free.
   - Isolated `q8_linear2` kernel microbench on `248320×6144`: **`927.8 GB/s`** (pure `i8_u4`: **`1,170.6 GB/s`**; `M=8` hardware NAX `nax_g64_sg4`: **`793.4 GB/s`**).
 - **Wave 7–10 Hardware Metal 4 NAX Prefill (`MaxM = 2048`, `shaders/prefill_engine.metal`, `src/prefill.hpp`):**
   - **Single-call `dynamic_extent` RHT-64 Per-Channel `W8A8` NAX (`--q8-dense 3`)** for both dense (`attn_proj = 71.8 ms`, ~193 TOPS) AND **all 512 routed MoE experts (`32×128` zero-spill `pf_expert_up_pc_nax32` + `pf_expert_down_pc_nax32` + 54-layer MoE-to-HC inject fusion -> `moe_nax = 203.6 ms`, `11.3×` faster than G64!)**.
@@ -138,7 +138,7 @@ The loader streams non-N-gram GPU tensors directly into two contiguous `MTLResou
 |---|---:|---:|---:|---:|---:|
 | **E8-N8 RTN-FP16 · 135 GiB RAM · 32/32 Top-1** | **`135 GiB`** | **`0.005926`** | **`0.044406`** | **`99.4091%`** | **`32/32`** |
 
-  *(Active default archive on disk is **`mlx-e8-n8-fp16-37995d60`** (`204.28 GiB` disk, `135 GiB` RAM in `--q8-dense 1`/`3`, hard `175 GiB` GPU safety cap, `0` swaps): no-clip `Q8 G64 FP16-meta` on all 56 routed-expert layers + `Q8 G32 FP16-meta` on all 128 N-gram tables.)*
+  *(Active default archive on disk is **`mlx-e8-n8-fp16-37995d60`** (`204.28 GiB` disk, `135 GiB` RAM in `--q8-dense 1`/`3`, hard `175 GiB` GPU safety cap): no-clip `Q8 G64 FP16-meta` on all 56 routed-expert layers + `Q8 G32 FP16-meta` on all 128 N-gram tables.)*
 - **Wave 6–13 Adaptive Native DFlash-2 Speculative Decoding (`shaders/dflash2.metal`, `src/dflash2.hpp`) with [`Dyluhn/Agnes-3.1-Pro-DFlash2`](https://huggingface.co/Dyluhn/Agnes-3.1-Pro-DFlash2) (`1.12 GiB` on-load RHT-64 PC int8, 5 layers, `draft = 2.88 ms`, 256-thread SRAM `pf_moe_group` + fused `pf_hc_mix_i8_g` / `pf_gated_norm_i8` / `pf_hc_act_i8` -> `verify = 33.07 ms`, adaptive `M = 4/8` + automatic C=1 bypass + lossless state rollback):**
   - **Structured JSON (`--q8-dense 1`):** **`153.3 tok/s`** real wall-clock (**`5.9–6.1 tok/step`** acceptance, `draft = 2.89 ms`, `verify = 33.1 ms` — beats 2× Radeon AI PRO R9700 5-bit's `112.9 tok/s` by +26%!).
   - **Code (Python LRU Cache, `--q8-dense 1`):** **`131.6 tok/s`** (**`4.95 tok/step`** acceptance, `draft = 2.90 ms`, `verify = 33.07 ms` — beats 2× R9700 5-bit's `113.7 tok/s`!).
