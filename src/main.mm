@@ -1,5 +1,6 @@
 #include "layer.hpp"
 #include "ngram.hpp"
+#include "prefill.hpp"
 #include <algorithm>
 #include <charconv>
 #include <chrono>
@@ -51,12 +52,15 @@ struct Decoder {
     Buffer h=gpu.floats(10240), scores=gpu.floats(248320);
     Ref table;
     std::unique_ptr<NGram> ple;
+    std::unique_ptr<PrefillEngine> prefiller;
     std::vector<std::unique_ptr<DecoderLayer>> layers;
+    bool useBatchPrefill = true;
     unsigned pos=0;
-    size_t bodySize=0;
+    size_t bodySize=0, logitsEnd=0, argmaxEnd=0;
 
     Decoder(const char *dir,unsigned depth,unsigned ctx=4096,int q8Mode=0) : maxCtx(ctx), ws(gpu,ctx) {
         require(ctx>=64 && ctx<=65536,"Context limit must be 64..65536");
+        if (const char *pf=getenv("AGNES_PREFILL")) useBatchPrefill = (std::string(pf) != "0");
         load(weights,dir,depth);
         table=weights.getRef("model.language_model.embed_tokens.weight",@[@248320,@2560]);
         if (depth>=2) ple=std::make_unique<NGram>(weights);
@@ -67,8 +71,14 @@ struct Decoder {
             }
         }
         bodySize=gpu.program.size();
-        if (depth==56) layers.back()->finish(scores);
+        if (depth==56) {
+            layers.back()->finishLogits(scores);
+            logitsEnd=gpu.program.size();
+            layers.back()->finishArgmax();
+            argmaxEnd=gpu.program.size();
+        }
         weights.releaseStaging();
+        if (useBatchPrefill) prefiller = std::make_unique<PrefillEngine>(gpu, weights);
         // Slabs now hold the dense/expert weights. Retain only N-gram index entries.
         std::erase_if(weights.index,[](const auto &entry){return entry.first.find(".ngram_embedding.")==std::string::npos;});
     }
@@ -85,9 +95,31 @@ struct Decoder {
             if (l->idxRaw) memset(l->idxRaw.contents,0,l->idxRaw.length);
         }
     }
-    void prompt(const std::vector<unsigned> &ids,bool head) {
-        require(!ids.empty() && ids.size()<=maxCtx,"Prompt exceeds configured context");
-        for (size_t j=0;j<ids.size();++j) step(ids[j],head && j+1==ids.size());
+    enum class HeadMode { None, Logits, Argmax };
+    void prompt(const std::vector<unsigned> &ids,HeadMode head) {
+        require(!ids.empty() && pos+ids.size()<=maxCtx,"Prompt exceeds configured context");
+        size_t j=0;
+        while (j<ids.size()) {
+            size_t rem=ids.size()-j;
+            if (prefiller && rem>=4 && pos+4<=2051) {
+                unsigned chunk=unsigned(std::min<size_t>({rem, PrefillEngine::MaxM, 2051u-pos}));
+                bool last=(j+chunk==ids.size());
+                size_t hs=0, he=0;
+                if (last && head==HeadMode::Logits) { hs=bodySize; he=logitsEnd; }
+                else if (last && head==HeadMode::Argmax) { hs=logitsEnd; he=argmaxEnd; }
+                prefiller->runChunk(layers,ple.get(),table,h,ids.data()+j,chunk,pos,hs,he);
+                pos+=chunk;
+                j+=chunk;
+            } else {
+                step(ids[j],j+1==ids.size() ? head : HeadMode::None);
+                ++j;
+            }
+        }
+    }
+    unsigned argmaxToken() const {
+        auto out=static_cast<const uint32_t*>(ws.argmaxOut.contents);
+        require(out[1]==1u,"Non-finite logits");
+        return out[0];
     }
     void writeVector(Buffer buf) {
         auto x=static_cast<const float*>(buf.contents);
@@ -96,7 +128,7 @@ struct Decoder {
         require(std::cout.good(),"Vector output failed");
     }
     double lastNgramUs=0, lastEncodeUs=0, lastWaitUs=0;
-    double step(unsigned token,bool head=false) {
+    double step(unsigned token,HeadMode head=HeadMode::None) {
         @autoreleasepool {
             require(pos<maxCtx,"Context limit reached");
             auto t0=std::chrono::steady_clock::now();
@@ -107,8 +139,10 @@ struct Decoder {
             require(e!=nil,"Cannot create Metal command encoder");
             gpu.run(e,"embed",10240/32,{table,h},&token);
             [e memoryBarrierWithScope:MTLBarrierScopeBuffers];
-            require(!head || layers.size()==56,"Logits require all layers");
-            gpu.replay(e,pos,head ? gpu.program.size() : bodySize);
+            require(head==HeadMode::None || layers.size()==56,"LM head requires all 56 layers");
+            gpu.replayRange(e,pos,0,bodySize);
+            if (head==HeadMode::Logits) gpu.replayRange(e,pos,bodySize,logitsEnd);
+            else if (head==HeadMode::Argmax) gpu.replayRange(e,pos,logitsEnd,argmaxEnd);
             [e endEncoding];
             [cb commit];
             auto t2=std::chrono::steady_clock::now();
@@ -153,10 +187,47 @@ int main(int argc,char **argv) {
                     std::vector<unsigned> ids;
                     for (std::string value;input>>value;) ids.push_back(parse(value.c_str(),248319));
                     if (d.pos) d.reset();
-                    d.prompt(ids,full);
+                    d.prompt(ids,full ? Decoder::HeadMode::Logits : Decoder::HeadMode::None);
                     d.writeVector(full ? d.scores : d.h);
                 }
                 require(d.pos>0,"Missing prompts");
+                return 0;
+            }
+            if (mode=="worker") {
+                Decoder d(argv[1],56,ctx,q8Dense);
+                std::cout<<"READY"<<std::endl;
+                std::string line;
+                while (std::getline(std::cin,line)) {
+                    if (line.empty()) continue;
+                    std::istringstream in(line);
+                    std::string cmd; in>>cmd;
+                    if (cmd=="QUIT") break;
+                    require(cmd=="STREAM","Expected STREAM <limit> <id0> <id1> ...");
+                    std::string limStr; in>>limStr;
+                    unsigned limit=parse(limStr.c_str(),ctx);
+                    std::vector<unsigned> ids;
+                    for (std::string v; in>>v;) ids.push_back(parse(v.c_str(),248319));
+                    if (ids.empty() || ids.size()+limit-1>ctx) {
+                        std::cout<<"ERR context_or_empty"<<std::endl;
+                        continue;
+                    }
+                    if (d.pos) d.reset();
+                    auto pt0=std::chrono::steady_clock::now();
+                    d.prompt(ids,Decoder::HeadMode::Argmax);
+                    double ttftMs=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-pt0).count();
+                    unsigned gen=0;
+                    auto dt0=std::chrono::steady_clock::now();
+                    for (unsigned i=0;i<limit;++i) {
+                        unsigned id=d.argmaxToken();
+                        std::cout<<"TOK "<<id<<std::endl;
+                        ++gen;
+                        if (id==248044 || id==248046 || i+1==limit) break;
+                        d.step(id,Decoder::HeadMode::Argmax);
+                    }
+                    double decSec=std::chrono::duration<double>(std::chrono::steady_clock::now()-dt0).count();
+                    double tps=(gen>1 && decSec>0) ? (gen-1)/decSec : 0.0;
+                    std::cout<<"DONE "<<ttftMs<<" "<<tps<<" "<<gen<<std::endl;
+                }
                 return 0;
             }
             if (mode=="profile") {
@@ -218,31 +289,33 @@ int main(int argc,char **argv) {
             require(tokens.size()+limit-1<=ctx,"Context exceeds configured limit");
             Decoder d(argv[1],depth,ctx,q8Dense);
             if (full) {
-                d.prompt(tokens,true);
-                auto logits=static_cast<const float*>(d.scores.contents);
-                double genGpuUs=0, genNgUs=0, genEncUs=0, genWaitUs=0, genWallUs=0;
-                unsigned genSteps=0;
-                auto genT0=std::chrono::steady_clock::now();
-                for (unsigned i=0;i<limit;++i) {
-                    require(std::all_of(logits,logits+248320,[](float x){return std::isfinite(x);}),"Non-finite logits");
-                    if (mode=="logits") {
-                        d.writeVector(d.scores);
-                        break;
+                bool isLogits = (mode=="logits");
+                auto pfT0=std::chrono::steady_clock::now();
+                d.prompt(tokens,isLogits ? Decoder::HeadMode::Logits : Decoder::HeadMode::Argmax);
+                double pfMs=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-pfT0).count();
+                if (!isLogits) std::cerr<<"[agnes_metal] prefill="<<tokens.size()<<" tok in "<<pfMs<<"ms ("<<(1e3*tokens.size()/pfMs)<<" tok/s)\n";
+                if (isLogits) {
+                    d.writeVector(d.scores);
+                } else {
+                    double genGpuUs=0, genNgUs=0, genEncUs=0, genWaitUs=0, genWallUs=0;
+                    unsigned genSteps=0;
+                    auto genT0=std::chrono::steady_clock::now();
+                    for (unsigned i=0;i<limit;++i) {
+                        unsigned id=d.argmaxToken();
+                        std::cout<<id<<std::endl;
+                        if (id==248044 || id==248046 || i+1==limit) break;
+                        genGpuUs+=d.step(id,Decoder::HeadMode::Argmax);
+                        genNgUs+=d.lastNgramUs; genEncUs+=d.lastEncodeUs; genWaitUs+=d.lastWaitUs;
+                        ++genSteps;
                     }
-                    unsigned id=std::max_element(logits,logits+248320)-logits;
-                    std::cout<<id<<std::endl;
-                    if (id==248044 || id==248046 || i+1==limit) break;
-                    genGpuUs+=d.step(id,true);
-                    genNgUs+=d.lastNgramUs; genEncUs+=d.lastEncodeUs; genWaitUs+=d.lastWaitUs;
-                    ++genSteps;
+                    genWallUs=std::chrono::duration<double,std::micro>(std::chrono::steady_clock::now()-genT0).count();
+                    if (genSteps) std::cerr<<"[agnes_metal] steps="<<genSteps
+                        <<" wall="<<(genWallUs/genSteps)/1e3<<"ms ("<<(1e6*genSteps/genWallUs)<<" tok/s)"
+                        <<" | GPU="<<(genGpuUs/genSteps)/1e3<<"ms"
+                        <<" ngram="<<(genNgUs/genSteps)/1e3<<"ms"
+                        <<" encode="<<(genEncUs/genSteps)/1e3<<"ms"
+                        <<" wait="<<(genWaitUs/genSteps)/1e3<<"ms\n";
                 }
-                genWallUs=std::chrono::duration<double,std::micro>(std::chrono::steady_clock::now()-genT0).count();
-                if (genSteps) std::cerr<<"[agnes_metal] steps="<<genSteps
-                    <<" wall="<<(genWallUs/genSteps)/1e3<<"ms ("<<(1e6*genSteps/genWallUs)<<" tok/s)"
-                    <<" | GPU="<<(genGpuUs/genSteps)/1e3<<"ms"
-                    <<" ngram="<<(genNgUs/genSteps)/1e3<<"ms"
-                    <<" encode="<<(genEncUs/genSteps)/1e3<<"ms"
-                    <<" wait="<<(genWaitUs/genSteps)/1e3<<"ms\n";
             } else if (mode=="trace" || mode=="stack") {
                 std::ofstream out(partial ? "build/stack.bin" : "build/layer0.bin",std::ios::binary);
                 for (auto t:tokens) { d.step(t); d.dump(out,partial); }

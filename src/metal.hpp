@@ -87,20 +87,24 @@ struct Metal {
     Program program;
     explicit Metal(NSString *shader = @"shaders/decode.metal") {
         require(queue != nil, "Metal device unavailable");
+        loadLibrary(shader);
+    }
+    void loadLibrary(NSString *shader) {
         NSError *err = nil;
         NSString *source = [NSString stringWithContentsOfFile:shader encoding:NSUTF8StringEncoding error:&err];
         require(source != nil, "Missing shader: "s+shader.UTF8String);
         MTLCompileOptions *opts = [MTLCompileOptions new];
         opts.languageVersion = MTLLanguageVersion4_0;
         opts.mathMode = MTLMathModeFast;
-        library = [device newLibraryWithSource:source options:opts error:&err];
-        if (!library) throw std::runtime_error(err.localizedDescription.UTF8String);
-        for (NSString *name in library.functionNames) {
-            auto fn = [library newFunctionWithName:name];
+        id<MTLLibrary> lib = [device newLibraryWithSource:source options:opts error:&err];
+        if (!lib) throw std::runtime_error(err.localizedDescription.UTF8String);
+        if (!library) library = lib;
+        for (NSString *name in lib.functionNames) {
+            auto fn = [lib newFunctionWithName:name];
             Pipeline p = [device newComputePipelineStateWithFunction:fn error:&err];
             if (!p) throw std::runtime_error(err.localizedDescription.UTF8String);
             require(p.threadExecutionWidth == 32, "Expected 32-lane SIMD groups");
-            pipelines.emplace(name.UTF8String,p);
+            pipelines[name.UTF8String] = p;
         }
     }
 
@@ -144,9 +148,12 @@ struct Metal {
         d.barrier=true;
         program.push_back(d);
     }
-    void replay(Encoder enc,unsigned pos,size_t count) const {
+    void replayRange(Encoder enc,unsigned pos,size_t start,size_t end) const {
         Pipeline last=nil;
-        for (size_t j=0;j<count;++j) program[j].encode(enc,pos,&last);
+        for (size_t j=start;j<end;++j) program[j].encode(enc,pos,&last);
+    }
+    void replay(Encoder enc,unsigned pos,size_t count) const {
+        replayRange(enc,pos,0,count);
     }
 };
 
@@ -317,6 +324,40 @@ struct Weights {
         auto pair = std::make_pair(q, sb);
         q8Refs.emplace(name, pair);
         return pair;
+    }
+    // Interleave expert .scales and .biases into one coalesced 32-bit-per-group buffer on load.
+    Ref getInterleavedSB(const std::string &prefix, NSArray *shape, NSString *dtype) {
+        std::string key = prefix + ".__sb";
+        if (auto it = refs.find(key); it != refs.end()) return it->second;
+        auto ss = locate(prefix + ".scales", shape, dtype);
+        auto sb = locate(prefix + ".biases", shape, dtype);
+        require(ss.length == sb.length, "Scale/bias length mismatch: " + prefix);
+        size_t need = ss.length * 2u;
+        if (!stageBuf || stageBuf.length < need) {
+            stageBuf = [gpu.device newBufferWithLength:need options:MTLResourceStorageModeShared];
+            require(stageBuf != nil, "Cannot allocate SB staging buffer");
+        }
+        auto *stg = static_cast<uint8_t *>(stageBuf.contents);
+        readSpan(ss, stg);
+        readSpan(sb, stg + ss.length);
+        Ref out = allocSlab(need);
+        @autoreleasepool {
+            auto cb = [gpu.queue commandBuffer];
+            auto e = [cb computeCommandEncoder];
+            [e setComputePipelineState:gpu.pipelines.at("interleave_sb")];
+            [e setBuffer:stageBuf offset:0 atIndex:0];
+            [e setBuffer:stageBuf offset:ss.length atIndex:1];
+            [e setBuffer:out.buf offset:out.off atIndex:2];
+            uint32_t n = uint32_t(ss.length / 2u);
+            [e setBytes:&n length:4 atIndex:3];
+            [e dispatchThreadgroups:MTLSizeMake((n + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [e endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            require(!cb.error, "GPU interleave_sb failed: " + prefix);
+        }
+        refs.emplace(key, out);
+        return out;
     }
     void releaseStaging() { stageBuf = nil; }
 };

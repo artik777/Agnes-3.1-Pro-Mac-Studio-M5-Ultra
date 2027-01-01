@@ -13,8 +13,7 @@ import sys
 import tempfile
 from time import perf_counter
 
-import httpx
-from huggingface_hub import get_token, hf_hub_download
+from huggingface_hub import hf_hub_download
 import mlx.core as mx
 import numpy as np
 
@@ -91,7 +90,7 @@ def compute_ngram_ids(prompts, dense_dir, weight_map):
     return all_ids
 
 
-def fetch_bf16_ngram_rows(all_ids, weight_map, cache_path):
+def fetch_bf16_ngram_rows(all_ids, weight_map, hashes, cache_path, tmp_dir):
     if cache_path.is_file():
         data = np.load(cache_path)
         return dict(zip(data['ids'].tolist(), data['rows']))
@@ -101,37 +100,42 @@ def fetch_bf16_ngram_rows(all_ids, weight_map, cache_path):
         part, row = divmod(gid, NGRAM_ROWS)
         key = f'{LM}layers.1.ple.ple_embedding.ngram_embedding.shard_{part}.weight'
         by_shard.setdefault(weight_map[key], []).append((gid, key, row))
-    token = get_token()
-    headers = {'Authorization': f'Bearer {token}'} if token else {}
-    print(f'Fetching {len(unique)} unique BF16 N-gram rows across {len(by_shard)} shards via HTTP Range...', flush=True)
+    print(f'Extracting {len(unique)} unique BF16 N-gram rows across {len(by_shard)} shards via HF Hub (Xet)...', flush=True)
     t0 = perf_counter()
 
-    def fetch_shard(item):
+    def extract_shard(item):
         shard_name, entries = item
-        url = URL + shard_name
-        out = {}
-        with httpx.Client(headers=headers, follow_redirects=True, timeout=60.0) as client:
-            r = client.get(url, headers={'Range': 'bytes=0-16383'})
-            r.raise_for_status()
-            hdr_len = int.from_bytes(r.content[:8], 'little')
-            hdr = json.loads(r.content[8:8 + hdr_len])
+        path = Path(hf_hub_download(repo_id=REPO, filename=shard_name, revision=REV,
+                                    token=True, local_dir=tmp_dir))
+        with path.open('rb') as f:
+            if hashlib.file_digest(f, 'sha256').hexdigest() != hashes[shard_name]:
+                path.unlink(missing_ok=True)
+                raise ValueError('SHA256 mismatch: ' + shard_name)
+            f.seek(0)
+            hdr_len = int.from_bytes(f.read(8), 'little')
+            hdr = json.loads(f.read(hdr_len))
             base = 8 + hdr_len
+            out = {}
             for gid, key, row in entries:
-                off = base + hdr[key]['data_offsets'][0] + row * 160 * 2
-                rr = client.get(url, headers={'Range': f'bytes={off}-{off + 319}'})
-                rr.raise_for_status()
-                assert len(rr.content) == 320
-                out[gid] = np.frombuffer(rr.content, dtype='<u2').copy()
+                f.seek(base + hdr[key]['data_offsets'][0] + row * 160 * 2)
+                raw = f.read(320)
+                assert len(raw) == 320
+                out[gid] = np.frombuffer(raw, dtype='<u2').copy()
+        path.unlink(missing_ok=True)
         return out
 
     rows = {}
-    with ThreadPoolExecutor(16) as pool:
-        for part in pool.map(fetch_shard, by_shard.items()):
+    with ThreadPoolExecutor(4) as pool:
+        for i, part in enumerate(pool.map(extract_shard, sorted(by_shard.items())), 1):
             rows.update(part)
+            if i % 8 == 0 or i == len(by_shard):
+                print(f'  N-gram shards extracted: {i}/{len(by_shard)} ({perf_counter() - t0:.1f}s)', flush=True)
     ids_arr = np.array(unique, dtype=np.uint32)
     rows_arr = np.stack([rows[i] for i in unique])
     cache_path.parent.mkdir(parents=True, exist_ok=True)
-    np.savez(cache_path, ids=ids_arr, rows=rows_arr)
+    stage = cache_path.with_suffix('.tmp.npz')
+    np.savez(stage, ids=ids_arr, rows=rows_arr)
+    stage.replace(cache_path)
     print(f'Cached {len(unique)} BF16 N-gram rows ({rows_arr.nbytes / 1e6:.2f} MB) in {perf_counter() - t0:.1f}s', flush=True)
     return rows
 
@@ -343,7 +347,7 @@ def main():
             w = load_dense_layer(layer_idx, args.dense_dir, weight_map)
             if layer_idx == 1:
                 all_ids = compute_ngram_ids(prompts, args.dense_dir, weight_map)
-                ngram_rows = fetch_bf16_ngram_rows(all_ids, weight_map, args.work_dir / 'ngram_bf16.npz')
+                ngram_rows = fetch_bf16_ngram_rows(all_ids, weight_map, hashes, args.work_dir / 'ngram_bf16.npz', tmp_dir)
                 h_list = run_ple(h_list, all_ids, ngram_rows, w)
                 h_cat = mx.concatenate(h_list, axis=0)
             x_cat, inj = run_hyper(h_cat, w, 'attn_hyper_connection.')

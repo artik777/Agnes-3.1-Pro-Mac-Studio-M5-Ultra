@@ -22,7 +22,14 @@ kernel void embed(device const bfloat *table, device float *h, constant uint &to
 inline float4 bf4(uint2 u) { return float4(as_type<bfloat4>(u)); }
 inline float q8_dot4(uint w, float4 x) { return dot(float4(as_type<uchar4>(w)), x); }
 
-// On-load BF16 -> affine Q8 G64 quantizer with compact half2 {scale, bias} (subnormal-safe).
+// Interleave separate 16-bit scales and biases into one coalesced {scale, bias} buffer on load.
+[[kernel, max_total_threads_per_threadgroup(256)]]
+void interleave_sb(device const ushort *s, device const ushort *b, device ushort2 *out,
+                   constant uint &n, IDX) {
+    if (i < n) out[i] = ushort2(s[i], b[i]);
+}
+
+// On-load BF16 -> affine Q8 G64 quantizer with 1-step least-squares MSE refinement & half2 {scale, bias}.
 [[kernel, max_total_threads_per_threadgroup(256)]]
 void quantize_bf16_q8(device const bfloat2 *src, device uchar *dst_q, device half2 *dst_sb,
                       constant uint &num_groups, ROW) {
@@ -37,9 +44,35 @@ void quantize_bf16_q8(device const bfloat2 *src, device uchar *dst_q, device hal
     half h_sc = span > 0.f ? half(span / 255.f) : half(0.f);
     float fs = float(h_sc);
     float inv = fs > 0.f ? 1.f / fs : 0.f;
+    float q0 = clamp(rint((v.x - fb) * inv), 0.f, 255.f);
+    float q1 = clamp(rint((v.y - fb) * inv), 0.f, 255.f);
+    float e0 = (q0 * fs + fb) - v.x, e1 = (q1 * fs + fb) - v.y;
+    float best_mse = simd_sum(e0 * e0 + e1 * e1);
+    // Single least-squares update of (scale, bias), accepted strictly if rounded MSE drops.
+    float mx = simd_sum(v.x + v.y) * (1.f / 64.f);
+    float mq = simd_sum(q0 + q1) * (1.f / 64.f);
+    float dq0 = q0 - mq, dq1 = q1 - mq;
+    float vq = simd_sum(dq0 * dq0 + dq1 * dq1);
+    float cov = simd_sum(dq0 * (v.x - mx) + dq1 * (v.y - mx));
+    if (vq > 0.f) {
+        half n_sc = half(cov / vq);
+        float nfs = float(n_sc);
+        half n_bi = half(mx - nfs * mq);
+        float nfb = float(n_bi);
+        if (nfs > 0.f && isfinite(nfs) && isfinite(nfb)) {
+            float ninv = 1.f / nfs;
+            float nq0 = clamp(rint((v.x - nfb) * ninv), 0.f, 255.f);
+            float nq1 = clamp(rint((v.y - nfb) * ninv), 0.f, 255.f);
+            float ne0 = (nq0 * nfs + nfb) - v.x, ne1 = (nq1 * nfs + nfb) - v.y;
+            float nmse = simd_sum(ne0 * ne0 + ne1 * ne1);
+            if (nmse < best_mse) {
+                h_sc = n_sc; h_bi = n_bi; q0 = nq0; q1 = nq1;
+            }
+        }
+    }
     uint ob = row * 64u + lane * 2u;
-    dst_q[ob]      = uchar(clamp(rint((v.x - fb) * inv), 0.f, 255.f));
-    dst_q[ob + 1u] = uchar(clamp(rint((v.y - fb) * inv), 0.f, 255.f));
+    dst_q[ob]      = uchar(q0);
+    dst_q[ob + 1u] = uchar(q1);
     if (!lane) dst_sb[row] = half2(h_sc, h_bi);
 }
 
@@ -95,6 +128,155 @@ void q8_linear2(device const uchar *wq, device const half2 *wsb, device const fl
                 uint tg_id [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                 uint lane [[thread_index_in_simdgroup]]) {
     q8_linear2_impl<0, 16>(wq, wsb, x, y, nullptr, nullptr, rw, tg_id, sg, lane);
+}
+
+// Fused Q8 LM head + per-TG tile-argmax (15520 TGs -> eliminates 993 KB logit write + CPU scan).
+[[kernel, max_total_threads_per_threadgroup(256)]]
+void q8_lm_argmax_p1(device const uchar *wq, device const half2 *wsb, device const float *x,
+                     device float *tile_val, device uint *tile_id, constant uint2 &rw,
+                     uint tg_id [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                     uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float sg_v[8];
+    threadgroup uint sg_i[8];
+    uint r0 = tg_id * 16u + sg * 2u;
+    float best_v = -INFINITY;
+    uint best_i = 0u;
+    if (r0 < rw.x) {
+        uint r1 = min(r0 + 1u, rw.x - 1u);
+        uint K16 = rw.y >> 4, G = rw.y >> 6;
+        device const float4 *x4 = (device const float4 *)x;
+        device const uint4 *q0 = (device const uint4 *)(wq + ulong(r0) * rw.y);
+        device const uint4 *q1 = (device const uint4 *)(wq + ulong(r1) * rw.y);
+        device const half2 *s0 = wsb + ulong(r0) * G;
+        device const half2 *s1 = wsb + ulong(r1) * G;
+        float a0 = 0.f, a1 = 0.f;
+        for (uint c = lane; c < K16; c += 32u) {
+            uint g = c >> 2, xb = c << 2;
+            float4 xf0 = x4[xb], xf1 = x4[xb+1u], xf2 = x4[xb+2u], xf3 = x4[xb+3u];
+            float4 xs4 = (xf0 + xf1) + (xf2 + xf3);
+            float xsum = (xs4.x + xs4.z) + (xs4.y + xs4.w);
+            uint4 u0 = q0[c], u1 = q1[c];
+            float2 sb0 = float2(s0[g]), sb1 = float2(s1[g]);
+            float d0 = q8_dot4(u0.x, xf0) + q8_dot4(u0.y, xf1) + q8_dot4(u0.z, xf2) + q8_dot4(u0.w, xf3);
+            float d1 = q8_dot4(u1.x, xf0) + q8_dot4(u1.y, xf1) + q8_dot4(u1.z, xf2) + q8_dot4(u1.w, xf3);
+            a0 = fma(d0, sb0.x, fma(xsum, sb0.y, a0));
+            a1 = fma(d1, sb1.x, fma(xsum, sb1.y, a1));
+        }
+        float res0 = simd_sum(a0), res1 = simd_sum(a1);
+        if (!isfinite(res0) || (r0 + 1u < rw.x && !isfinite(res1))) {
+            best_v = NAN;
+        } else if (r0 + 1u < rw.x && res1 > res0) {
+            best_v = res1; best_i = r0 + 1u;
+        } else {
+            best_v = res0; best_i = r0;
+        }
+    }
+    if (!lane) { sg_v[sg] = best_v; sg_i[sg] = best_i; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!sg && !lane) {
+        float mv = -INFINITY; uint mi = 0u;
+        for (uint s = 0u; s < 8u; ++s) {
+            float v = sg_v[s];
+            if (isnan(v)) { mv = NAN; break; }
+            if (v > mv || (v == mv && sg_i[s] < mi)) { mv = v; mi = sg_i[s]; }
+        }
+        tile_val[tg_id] = mv;
+        tile_id[tg_id] = mi;
+    }
+}
+
+// Fused BF16 LM head + per-TG tile-argmax.
+[[kernel, max_total_threads_per_threadgroup(256)]]
+void bf16_lm_argmax_p1(device const bfloat *w, device const float *x,
+                       device float *tile_val, device uint *tile_id, constant uint2 &rw,
+                       uint tg_id [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                       uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float sg_v[8];
+    threadgroup uint sg_i[8];
+    uint r0 = tg_id * 16u + sg * 2u;
+    float best_v = -INFINITY;
+    uint best_i = 0u;
+    if (r0 < rw.x) {
+        uint r1 = min(r0 + 1u, rw.x - 1u);
+        uint K8 = rw.y >> 3;
+        device const float4 *x4 = (device const float4 *)x;
+        device const uint4 *w0 = (device const uint4 *)(w + ulong(r0) * rw.y);
+        device const uint4 *w1 = (device const uint4 *)(w + ulong(r1) * rw.y);
+        float4 a0 = 0.f, a1 = 0.f;
+        uint j = lane;
+        for (; j + 32u < K8; j += 64u) {
+            uint j1 = j + 32u;
+            float4 x0a = x4[j*2u], x0b = x4[j*2u+1u];
+            uint4 u0 = w0[j], v0 = w1[j];
+            a0 = fma(bf4(u0.xy), x0a, fma(bf4(u0.zw), x0b, a0));
+            a1 = fma(bf4(v0.xy), x0a, fma(bf4(v0.zw), x0b, a1));
+            float4 x1a = x4[j1*2u], x1b = x4[j1*2u+1u];
+            uint4 u1 = w0[j1], v1 = w1[j1];
+            a0 = fma(bf4(u1.xy), x1a, fma(bf4(u1.zw), x1b, a0));
+            a1 = fma(bf4(v1.xy), x1a, fma(bf4(v1.zw), x1b, a1));
+        }
+        for (; j < K8; j += 32u) {
+            float4 xa = x4[j*2u], xb = x4[j*2u+1u];
+            uint4 u0 = w0[j], v0 = w1[j];
+            a0 = fma(bf4(u0.xy), xa, fma(bf4(u0.zw), xb, a0));
+            a1 = fma(bf4(v0.xy), xa, fma(bf4(v0.zw), xb, a1));
+        }
+        float res0 = simd_sum((a0.x + a0.z) + (a0.y + a0.w));
+        float res1 = simd_sum((a1.x + a1.z) + (a1.y + a1.w));
+        if (!isfinite(res0) || (r0 + 1u < rw.x && !isfinite(res1))) {
+            best_v = NAN;
+        } else if (r0 + 1u < rw.x && res1 > res0) {
+            best_v = res1; best_i = r0 + 1u;
+        } else {
+            best_v = res0; best_i = r0;
+        }
+    }
+    if (!lane) { sg_v[sg] = best_v; sg_i[sg] = best_i; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!sg && !lane) {
+        float mv = -INFINITY; uint mi = 0u;
+        for (uint s = 0u; s < 8u; ++s) {
+            float v = sg_v[s];
+            if (isnan(v)) { mv = NAN; break; }
+            if (v > mv || (v == mv && sg_i[s] < mi)) { mv = v; mi = sg_i[s]; }
+        }
+        tile_val[tg_id] = mv;
+        tile_id[tg_id] = mi;
+    }
+}
+
+// Phase 2 argmax reduction across 15520 tiles (1 TG x 256 threads -> out[0]=id, out[1]=finite_ok).
+[[kernel, max_total_threads_per_threadgroup(256)]]
+void argmax_p2(device const float *tile_val, device const uint *tile_id,
+               device uint *out, constant uint &num_tiles,
+               uint tid [[thread_index_in_threadgroup]],
+               uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float sg_v[8];
+    threadgroup uint sg_i[8];
+    float mv = -INFINITY;
+    uint mi = 0u;
+    bool ok = true;
+    for (uint t = tid; t < num_tiles; t += 256u) {
+        float v = tile_val[t];
+        if (!isfinite(v)) { ok = false; }
+        else if (v > mv || (v == mv && tile_id[t] < mi)) { mv = v; mi = tile_id[t]; }
+    }
+    if (!ok) mv = NAN;
+    float sm = simd_max(mv);
+    bool any_nan = simd_any(isnan(mv));
+    uint winner = simd_min((!any_nan && mv == sm) ? mi : 0xFFFFFFFFu);
+    if (!lane) { sg_v[sg] = any_nan ? NAN : sm; sg_i[sg] = winner; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!sg && !lane) {
+        float fm = -INFINITY; uint fi = 0u; uint fok = 1u;
+        for (uint s = 0u; s < 8u; ++s) {
+            float v = sg_v[s];
+            if (!isfinite(v)) { fok = 0u; break; }
+            if (v > fm || (v == fm && sg_i[s] < fi)) { fm = v; fi = sg_i[s]; }
+        }
+        out[0] = fi;
+        out[1] = fok;
+    }
 }
 
 [[kernel, max_total_threads_per_threadgroup(128)]]
@@ -673,10 +855,10 @@ kernel void route(device const float *logits, device uint *ids, device float *p,
     }
 }
 
-// Fused gate + up Q8/Q6 G64 expert projection; 128-bit uint4 loads, zero register spill.
-template <uint Bits, typename Scale>
+// Fused gate + up Q8/Q6 G64 expert projection; interleaved Scale2 {scale, bias} + 128-bit uint4.
+template <uint Bits, typename Scale2>
 [[kernel, max_total_threads_per_threadgroup(256)]]
-void expert_up(device const uchar *w, device const Scale *s, device const Scale *b,
+void expert_up(device const uchar *w, device const Scale2 *sb,
                device const uint *ids, device const float *x, device float *out, ROW) {
     uint id = ids[row / 640u], r = row % 640u;
     ulong row_g = ulong(id) * 1280u + r;
@@ -686,8 +868,8 @@ void expert_up(device const uchar *w, device const Scale *s, device const Scale 
     if constexpr (Bits == 8) {
         device const uint4 *wg16 = (device const uint4 *)(w + row_g * 2560u);
         device const uint4 *wu16 = (device const uint4 *)(w + row_u * 2560u);
-        device const Scale *sg = s + row_g * 40u, *bg = b + row_g * 40u;
-        device const Scale *su = s + row_u * 40u, *bu = b + row_u * 40u;
+        device const Scale2 *sbg = sb + row_g * 40u;
+        device const Scale2 *sbu = sb + row_u * 40u;
         #pragma clang loop unroll(full)
         for (uint it = 0u; it < 5u; ++it) {
             uint c = it * 32u + lane;
@@ -697,10 +879,11 @@ void expert_up(device const uchar *w, device const Scale *s, device const Scale 
             float4 xs4 = (xf0 + xf1) + (xf2 + xf3);
             float xsum = (xs4.x + xs4.z) + (xs4.y + xs4.w);
             uint4 wg = wg16[c], wu = wu16[c];
+            float2 pg = float2(sbg[g]), pu = float2(sbu[g]);
             float dg = q8_dot4(wg.x, xf0) + q8_dot4(wg.y, xf1) + q8_dot4(wg.z, xf2) + q8_dot4(wg.w, xf3);
             float du = q8_dot4(wu.x, xf0) + q8_dot4(wu.y, xf1) + q8_dot4(wu.z, xf2) + q8_dot4(wu.w, xf3);
-            ag = fma(dg, float(sg[g]), fma(xsum, float(bg[g]), ag));
-            au = fma(du, float(su[g]), fma(xsum, float(bu[g]), au));
+            ag = fma(dg, pg.x, fma(xsum, pg.y, ag));
+            au = fma(du, pu.x, fma(xsum, pu.y, au));
         }
     } else {
         ulong base_g = row_g * 2560u, base_u = row_u * 2560u;
@@ -710,13 +893,13 @@ void expert_up(device const uchar *w, device const Scale *s, device const Scale 
             ulong og = ((base_g + col) >> 2) * 3u;
             uint vg = uint(w[og]) | (uint(w[og+1u]) << 8) | (uint(w[og+2u]) << 16);
             float4 wg = float4(uint4(vg, vg >> 6, vg >> 12, vg >> 18) & 63u);
-            ulong gg = (base_g + col) >> 6;
-            ag = fma(dot(wg, xv), float(s[gg]), fma(xs, float(b[gg]), ag));
+            float2 pg = float2(sb[(base_g + col) >> 6]);
+            ag = fma(dot(wg, xv), pg.x, fma(xs, pg.y, ag));
             ulong ou = ((base_u + col) >> 2) * 3u;
             uint vu = uint(w[ou]) | (uint(w[ou+1u]) << 8) | (uint(w[ou+2u]) << 16);
             float4 wu = float4(uint4(vu, vu >> 6, vu >> 12, vu >> 18) & 63u);
-            ulong gu = (base_u + col) >> 6;
-            au = fma(dot(wu, xv), float(s[gu]), fma(xs, float(b[gu]), au));
+            float2 pu = float2(sb[(base_u + col) >> 6]);
+            au = fma(dot(wu, xv), pu.x, fma(xs, pu.y, au));
         }
     }
     float g = simd_sum(ag), u = simd_sum(au);
@@ -724,43 +907,57 @@ void expert_up(device const uchar *w, device const Scale *s, device const Scale 
 }
 
 // Fuses 10-expert down_proj + probability combine + gated shared expert + 4-stream inject.
-template <uint Bits, typename Scale>
+// Interleaved Scale2 + 2-slot pipelined loads hide random expert DRAM latency.
+template <uint Bits, typename Scale2>
 [[kernel, max_total_threads_per_threadgroup(128)]]
-void expert_down_combine(device const uchar *w, device const Scale *s, device const Scale *b,
+void expert_down_combine(device const uchar *w, device const Scale2 *sb,
                          device const uint *ids, device const float *probs, device const float *mid,
                          device const float *sharedGate, device float *moe,
                          device float *h, device const float *inj, ROW) {
     float acc = 0.f;
-    for (uint slot = 0u; slot < 10u; ++slot) {
-        uint id = ids[slot];
-        float p = probs[slot];
-        device const float4 *x4 = (device const float4 *)(mid + slot * 640u);
-        ulong erow = ulong(id) * 2560u + row;
-        float eacc = 0.f;
-        if constexpr (Bits == 8) {
-            device const uint4 *w16 = (device const uint4 *)(w + erow * 640u);
-            device const Scale *sc = s + erow * 10u;
-            device const Scale *bi = b + erow * 10u;
-            {
-                uint c = lane, g = c >> 2, xb = c << 2;
-                float4 xf0 = x4[xb], xf1 = x4[xb+1u], xf2 = x4[xb+2u], xf3 = x4[xb+3u];
-                float4 xs4 = (xf0 + xf1) + (xf2 + xf3);
-                float xsum = (xs4.x + xs4.z) + (xs4.y + xs4.w);
-                uint4 wv = w16[c];
-                float d = q8_dot4(wv.x, xf0) + q8_dot4(wv.y, xf1) + q8_dot4(wv.z, xf2) + q8_dot4(wv.w, xf3);
-                eacc = fma(d, float(sc[g]), fma(xsum, float(bi[g]), eacc));
-            }
+    if constexpr (Bits == 8) {
+        uint c0 = lane, g0 = c0 >> 2, xb0 = c0 << 2;
+        uint c1 = 32u + lane, g1 = c1 >> 2, xb1 = c1 << 2;
+        for (uint slot = 0u; slot < 10u; slot += 2u) {
+            uint idA = ids[slot], idB = ids[slot + 1u];
+            float pA = probs[slot], pB = probs[slot + 1u];
+            device const float4 *xA = (device const float4 *)(mid + slot * 640u);
+            device const float4 *xB = (device const float4 *)(mid + (slot + 1u) * 640u);
+            ulong erA = ulong(idA) * 2560u + row, erB = ulong(idB) * 2560u + row;
+            device const uint4 *wA = (device const uint4 *)(w + erA * 640u);
+            device const uint4 *wB = (device const uint4 *)(w + erB * 640u);
+            device const Scale2 *sbA = sb + erA * 10u, *sbB = sb + erB * 10u;
+            uint4 wvA = wA[c0], wvB = wB[c0];
+            float2 scA = float2(sbA[g0]), scB = float2(sbB[g0]);
+            float4 af0 = xA[xb0], af1 = xA[xb0+1u], af2 = xA[xb0+2u], af3 = xA[xb0+3u];
+            float4 as4 = (af0 + af1) + (af2 + af3);
+            float eA = fma(q8_dot4(wvA.x,af0)+q8_dot4(wvA.y,af1)+q8_dot4(wvA.z,af2)+q8_dot4(wvA.w,af3), scA.x,
+                           ((as4.x+as4.z)+(as4.y+as4.w)) * scA.y);
+            float4 bf0 = xB[xb0], bf1 = xB[xb0+1u], bf2 = xB[xb0+2u], bf3 = xB[xb0+3u];
+            float4 bs4 = (bf0 + bf1) + (bf2 + bf3);
+            float eB = fma(q8_dot4(wvB.x,bf0)+q8_dot4(wvB.y,bf1)+q8_dot4(wvB.z,bf2)+q8_dot4(wvB.w,bf3), scB.x,
+                           ((bs4.x+bs4.z)+(bs4.y+bs4.w)) * scB.y);
             if (lane < 8u) {
-                uint c = 32u + lane, g = c >> 2, xb = c << 2;
-                float4 xf0 = x4[xb], xf1 = x4[xb+1u], xf2 = x4[xb+2u], xf3 = x4[xb+3u];
-                float4 xs4 = (xf0 + xf1) + (xf2 + xf3);
-                float xsum = (xs4.x + xs4.z) + (xs4.y + xs4.w);
-                uint4 wv = w16[c];
-                float d = q8_dot4(wv.x, xf0) + q8_dot4(wv.y, xf1) + q8_dot4(wv.z, xf2) + q8_dot4(wv.w, xf3);
-                eacc = fma(d, float(sc[g]), fma(xsum, float(bi[g]), eacc));
+                uint4 tA = wA[c1], tB = wB[c1];
+                float2 tscA = float2(sbA[g1]), tscB = float2(sbB[g1]);
+                af0 = xA[xb1]; af1 = xA[xb1+1u]; af2 = xA[xb1+2u]; af3 = xA[xb1+3u];
+                as4 = (af0 + af1) + (af2 + af3);
+                eA = fma(q8_dot4(tA.x,af0)+q8_dot4(tA.y,af1)+q8_dot4(tA.z,af2)+q8_dot4(tA.w,af3), tscA.x,
+                         fma(((as4.x+as4.z)+(as4.y+as4.w)), tscA.y, eA));
+                bf0 = xB[xb1]; bf1 = xB[xb1+1u]; bf2 = xB[xb1+2u]; bf3 = xB[xb1+3u];
+                bs4 = (bf0 + bf1) + (bf2 + bf3);
+                eB = fma(q8_dot4(tB.x,bf0)+q8_dot4(tB.y,bf1)+q8_dot4(tB.z,bf2)+q8_dot4(tB.w,bf3), tscB.x,
+                         fma(((bs4.x+bs4.z)+(bs4.y+bs4.w)), tscB.y, eB));
             }
-        } else {
-            ulong base = erow * 640u;
+            acc = fma(pA, eA, fma(pB, eB, acc));
+        }
+    } else {
+        for (uint slot = 0u; slot < 10u; ++slot) {
+            uint id = ids[slot];
+            float p = probs[slot];
+            device const float4 *x4 = (device const float4 *)(mid + slot * 640u);
+            ulong base = (ulong(id) * 2560u + row) * 640u;
+            float eacc = 0.f;
             #pragma clang loop unroll(full)
             for (uint col = 4u * lane; col < 640u; col += 128u) {
                 float4 xv = x4[col >> 2];
@@ -768,11 +965,11 @@ void expert_down_combine(device const uchar *w, device const Scale *s, device co
                 ulong off = ((base + col) >> 2) * 3u;
                 uint v = uint(w[off]) | (uint(w[off+1u]) << 8) | (uint(w[off+2u]) << 16);
                 float4 wv = float4(uint4(v, v >> 6, v >> 12, v >> 18) & 63u);
-                ulong g = (base + col) >> 6;
-                eacc = fma(dot(wv, xv), float(s[g]), fma(xs, float(b[g]), eacc));
+                float2 sc = float2(sb[(base + col) >> 6]);
+                eacc = fma(dot(wv, xv), sc.x, fma(xs, sc.y, eacc));
             }
+            acc = fma(p, eacc, acc);
         }
-        acc = fma(p, eacc, acc);
     }
     float total = simd_sum(acc);
     if (!lane) {
@@ -785,16 +982,16 @@ void expert_down_combine(device const uchar *w, device const Scale *s, device co
     }
 }
 
-#define SPEC_UP(B, T) template [[host_name("expert_up" #B #T)]] kernel void expert_up<B,T>( \
-    device const uchar *, device const T *, device const T *, \
+#define SPEC_UP(B, T, N) template [[host_name("expert_up" #B N)]] kernel void expert_up<B,T>( \
+    device const uchar *, device const T *, \
     device const uint *, device const float *, device float *, uint, uint);
-#define SPEC_DN(B, T) template [[host_name("expert_down" #B #T)]] kernel void expert_down_combine<B,T>( \
-    device const uchar *, device const T *, device const T *, \
+#define SPEC_DN(B, T, N) template [[host_name("expert_down" #B N)]] kernel void expert_down_combine<B,T>( \
+    device const uchar *, device const T *, \
     device const uint *, device const float *, device const float *, \
     device const float *, device float *, device float *, device const float *, uint, uint);
-SPEC_UP(6, bfloat)
-SPEC_DN(6, bfloat)
-SPEC_UP(8, bfloat)
-SPEC_DN(8, bfloat)
-SPEC_UP(8, half)
-SPEC_DN(8, half)
+SPEC_UP(6, bfloat2, "bfloat")
+SPEC_DN(6, bfloat2, "bfloat")
+SPEC_UP(8, bfloat2, "bfloat")
+SPEC_DN(8, bfloat2, "bfloat")
+SPEC_UP(8, half2, "half")
+SPEC_DN(8, half2, "half")

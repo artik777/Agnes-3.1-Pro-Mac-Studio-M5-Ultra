@@ -94,5 +94,48 @@ struct NGram {
         prev2=token==eos ? eos : prev;
         prev=token;
     }
+    void lookupBatch(const unsigned *tokens, unsigned M, Buffer dstBuf) {
+        std::vector<uint32_t> allIdx(size_t(M) * 16u);
+        for (unsigned m=0;m<M;++m) {
+            unsigned tok = tokens[m];
+            uint64_t mix=mul[0]*tok ^ mul[1]*prev;
+            for (unsigned h=0;h<16;++h) {
+                if (h==8) mix ^= mul[2]*prev2;
+                int64_t rem=std::bit_cast<int64_t>(mix)%int64_t(sizes[h]);
+                if (rem<0) rem+=int64_t(sizes[h]);
+                allIdx[size_t(m)*16u+h]=indices[h]=offsets[h]+rem;
+            }
+            prev2=tok==eos ? eos : prev;
+            prev=tok;
+        }
+        std::vector<uint8_t> qbuf(size_t(M)*16u*160u), sbuf(size_t(M)*16u*10u), bbuf(size_t(M)*16u*10u);
+        uint8_t *qp=qbuf.data(), *sp=sbuf.data(), *bp=bbuf.data();
+        const uint32_t *idxPtr=allIdx.data();
+        const auto *partsPtr=parts.data();
+        std::atomic<bool> ok{true};
+        std::atomic<bool> *okp=&ok;
+        dispatch_queue_t q=dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE,0);
+        dispatch_apply(size_t(M)*48u, q, ^(size_t task) {
+            size_t slot=task/3, kind=task%3;
+            unsigned id=idxPtr[slot];
+            const auto &part=partsPtr[id/rows];
+            size_t r=id%rows;
+            ssize_t got=0;
+            if (kind==0)      got=pread(part.fd,qp+slot*160u,160,off_t(part.qOff+r*160u));
+            else if (kind==1) got=pread(part.fd,sp+slot*10u, 10, off_t(part.sOff+r*10u));
+            else              got=pread(part.fd,bp+slot*10u, 10, off_t(part.bOff+r*10u));
+            if (got!=(kind==0 ? 160 : 10)) okp->store(false);
+        });
+        require(ok.load(),"PLE batch pread failed");
+        float *dst=static_cast<float*>(dstBuf.contents);
+        for (size_t slot=0;slot<size_t(M)*16u;++slot) {
+            for (unsigned g=0;g<5;++g) {
+                float scale=bf(sp+slot*10u+2*g), bias=bf(bp+slot*10u+2*g);
+                const uint8_t *rowq=qp+slot*160u+32*g;
+                for (unsigned k=0;k<32;++k) dst[32*g+k]=scale*rowq[k]+bias;
+            }
+            dst+=160;
+        }
+    }
 };
 } // namespace agnes
