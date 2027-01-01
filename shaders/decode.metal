@@ -12,31 +12,39 @@ kernel void embed(device const bfloat *table, device float *h, constant uint &to
     h[i] = float(table[ulong(token) * 2560u + i % 2560u]);
 }
 
-// 2-row per SIMD group, 8 SIMD groups (256 threads) = 16 rows/TG, 4x K-unrolled.
-template <int Mode>
+inline float4 bf4(uint2 u) { return float4(as_type<bfloat4>(u)); }
+inline float q8_dot4(uint w, float4 x) { return dot(float4(as_type<uchar4>(w)), x); }
+
+// 128-bit uint4 coalesced 2-row BF16 GEMV (8 bfloats = 16B/load, 256 threads = 16 rows/TG).
+template <int Mode, int RowsPerTG>
 inline void linear2_impl(device const bfloat *w, device const float *x, device float *y,
                          device float *h, device const float *inj, uint2 rw,
                          uint tg_id, uint sg, uint lane) {
-    uint r0 = tg_id * 16u + sg * 2u;
+    uint r0 = tg_id * uint(RowsPerTG) + sg * 2u;
     if (r0 >= rw.x) return;
     uint r1 = min(r0 + 1u, rw.x - 1u);
-    uint K4 = rw.y >> 2;
+    uint K8 = rw.y >> 3;
     device const float4 *x4 = (device const float4 *)x;
-    device const bfloat4 *w0 = (device const bfloat4 *)(w + ulong(r0) * rw.y);
-    device const bfloat4 *w1 = (device const bfloat4 *)(w + ulong(r1) * rw.y);
+    device const uint4 *w0 = (device const uint4 *)(w + ulong(r0) * rw.y);
+    device const uint4 *w1 = (device const uint4 *)(w + ulong(r1) * rw.y);
     float4 a0 = 0.f, a1 = 0.f;
     uint j = lane;
-    for (; j + 96u < K4; j += 128u) {
-        float4 x0 = x4[j], x1 = x4[j+32u], x2 = x4[j+64u], x3 = x4[j+96u];
-        a0 = fma(float4(w0[j]), x0, a0);     a1 = fma(float4(w1[j]), x0, a1);
-        a0 = fma(float4(w0[j+32u]), x1, a0); a1 = fma(float4(w1[j+32u]), x1, a1);
-        a0 = fma(float4(w0[j+64u]), x2, a0); a1 = fma(float4(w1[j+64u]), x2, a1);
-        a0 = fma(float4(w0[j+96u]), x3, a0); a1 = fma(float4(w1[j+96u]), x3, a1);
+    for (; j + 32u < K8; j += 64u) {
+        uint j1 = j + 32u;
+        float4 x0a = x4[j*2u], x0b = x4[j*2u+1u];
+        uint4 u0 = w0[j], v0 = w1[j];
+        a0 = fma(bf4(u0.xy), x0a, fma(bf4(u0.zw), x0b, a0));
+        a1 = fma(bf4(v0.xy), x0a, fma(bf4(v0.zw), x0b, a1));
+        float4 x1a = x4[j1*2u], x1b = x4[j1*2u+1u];
+        uint4 u1 = w0[j1], v1 = w1[j1];
+        a0 = fma(bf4(u1.xy), x1a, fma(bf4(u1.zw), x1b, a0));
+        a1 = fma(bf4(v1.xy), x1a, fma(bf4(v1.zw), x1b, a1));
     }
-    for (; j < K4; j += 32u) {
-        float4 xv = x4[j];
-        a0 = fma(float4(w0[j]), xv, a0);
-        a1 = fma(float4(w1[j]), xv, a1);
+    for (; j < K8; j += 32u) {
+        float4 xa = x4[j*2u], xb = x4[j*2u+1u];
+        uint4 u0 = w0[j], v0 = w1[j];
+        a0 = fma(bf4(u0.xy), xa, fma(bf4(u0.zw), xb, a0));
+        a1 = fma(bf4(v0.xy), xa, fma(bf4(v0.zw), xb, a1));
     }
     float s0 = simd_sum((a0.x + a0.z) + (a0.y + a0.w));
     float s1 = simd_sum((a1.x + a1.z) + (a1.y + a1.w));
@@ -66,17 +74,17 @@ inline void linear2_impl(device const bfloat *w, device const float *x, device f
 void linear2(device const bfloat *w, device const float *x, device float *y, constant uint2 &rw,
              uint tg_id [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
              uint lane [[thread_index_in_simdgroup]]) {
-    linear2_impl<0>(w, x, y, nullptr, nullptr, rw, tg_id, sg, lane);
+    linear2_impl<0, 16>(w, x, y, nullptr, nullptr, rw, tg_id, sg, lane);
 }
 
 [[kernel, max_total_threads_per_threadgroup(256)]]
 void linear2_hc_down(device const bfloat *w, device const float *x, device float *y, constant uint2 &rw,
                      uint tg_id [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                      uint lane [[thread_index_in_simdgroup]]) {
-    linear2_impl<1>(w, x, y, nullptr, nullptr, rw, tg_id, sg, lane);
+    linear2_impl<1, 16>(w, x, y, nullptr, nullptr, rw, tg_id, sg, lane);
 }
 
-// Split-K 256-thread/TG kernel for wide, low-row HC projections (320 down + 4 inject = 324 TGs).
+// Split-K 256-thread/TG 128-bit uint4 kernel for wide, low-row HC projections (324 TGs).
 [[kernel, max_total_threads_per_threadgroup(256)]]
 void hc_down_inject(device const bfloat *w_down, device const bfloat *w_inj,
                     device const float *norm, device float *low, device float *inj,
@@ -84,14 +92,16 @@ void hc_down_inject(device const bfloat *w_down, device const bfloat *w_inj,
                     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
     threadgroup float sg_sum[8];
     bool is_inj = r >= 320u;
-    device const bfloat4 *w4 = (device const bfloat4 *)((is_inj ? w_inj + ulong(r - 320u) * 10240u
-                                                                : w_down + ulong(r) * 10240u));
+    device const uint4 *w8 = (device const uint4 *)((is_inj ? w_inj + ulong(r - 320u) * 10240u
+                                                            : w_down + ulong(r) * 10240u));
     device const float4 *x4 = (device const float4 *)norm;
     float4 acc = 0.f;
-    // 2560 float4s / 256 threads = 10 iterations per thread (2x unrolled = 5 steps).
-    for (uint j = tid; j < 2560u; j += 512u) {
-        acc = fma(float4(w4[j]), x4[j], acc);
-        acc = fma(float4(w4[j + 256u]), x4[j + 256u], acc);
+    // 1280 uint4s / 256 threads = 5 iterations per thread (fully unrolled).
+    #pragma clang loop unroll(full)
+    for (uint it = 0u; it < 5u; ++it) {
+        uint j = it * 256u + tid;
+        uint4 u = w8[j];
+        acc = fma(bf4(u.xy), x4[j*2u], fma(bf4(u.zw), x4[j*2u+1u], acc));
     }
     float s = simd_sum((acc.x + acc.z) + (acc.y + acc.w));
     if (!lane) sg_sum[sg] = s;
@@ -110,58 +120,27 @@ void linear2_inject(device const bfloat *w, device const float *x, device float 
                     device float *h, device const float *inj, constant uint2 &rw,
                     uint tg_id [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
                     uint lane [[thread_index_in_simdgroup]]) {
-    uint r0 = tg_id * 8u + sg * 2u;
-    if (r0 >= rw.x) return;
-    uint r1 = min(r0 + 1u, rw.x - 1u);
-    uint K4 = rw.y >> 2;
-    device const float4 *x4 = (device const float4 *)x;
-    device const bfloat4 *w0 = (device const bfloat4 *)(w + ulong(r0) * rw.y);
-    device const bfloat4 *w1 = (device const bfloat4 *)(w + ulong(r1) * rw.y);
-    float4 a0 = 0.f, a1 = 0.f;
-    uint j = lane;
-    for (; j + 96u < K4; j += 128u) {
-        float4 x0 = x4[j], x1 = x4[j+32u], x2 = x4[j+64u], x3 = x4[j+96u];
-        a0 = fma(float4(w0[j]), x0, a0);     a1 = fma(float4(w1[j]), x0, a1);
-        a0 = fma(float4(w0[j+32u]), x1, a0); a1 = fma(float4(w1[j+32u]), x1, a1);
-        a0 = fma(float4(w0[j+64u]), x2, a0); a1 = fma(float4(w1[j+64u]), x2, a1);
-        a0 = fma(float4(w0[j+96u]), x3, a0); a1 = fma(float4(w1[j+96u]), x3, a1);
-    }
-    for (; j < K4; j += 32u) {
-        float4 xv = x4[j];
-        a0 = fma(float4(w0[j]), xv, a0);
-        a1 = fma(float4(w1[j]), xv, a1);
-    }
-    float s0 = simd_sum((a0.x + a0.z) + (a0.y + a0.w));
-    float s1 = simd_sum((a1.x + a1.z) + (a1.y + a1.w));
-    if (!lane) {
-        y[r0] = s0;
-        if (r0 + 1u < rw.x) y[r0 + 1u] = s1;
-        float g0 = 2.f * logistic(inj[0] * 0.25f);
-        float g1 = 2.f * logistic(inj[1] * 0.25f);
-        float g2 = 2.f * logistic(inj[2] * 0.25f);
-        float g3 = 2.f * logistic(inj[3] * 0.25f);
-        h[r0] += s0 * g0; h[2560u+r0] += s0 * g1; h[5120u+r0] += s0 * g2; h[7680u+r0] += s0 * g3;
-        if (r0 + 1u < rw.x) {
-            uint r = r0 + 1u;
-            h[r] += s1 * g0; h[2560u+r] += s1 * g1; h[5120u+r] += s1 * g2; h[7680u+r] += s1 * g3;
-        }
-    }
+    linear2_impl<2, 8>(w, x, y, h, inj, rw, tg_id, sg, lane);
 }
 
-// Fused shared-expert gate + up + SwiGLU; reads x[2560] once per row.
+// Fused shared-expert gate + up + SwiGLU; 128-bit uint4 loads, reads x[2560] once per row.
 [[kernel, max_total_threads_per_threadgroup(256)]]
 void linear_swiglu(device const bfloat *wg, device const bfloat *wu, device const float *x,
                    device float *out, ROW) {
     device const float4 *x4 = (device const float4 *)x;
-    device const bfloat4 *g4 = (device const bfloat4 *)(wg + ulong(row) * 2560u);
-    device const bfloat4 *u4 = (device const bfloat4 *)(wu + ulong(row) * 2560u);
+    device const uint4 *g8 = (device const uint4 *)(wg + ulong(row) * 2560u);
+    device const uint4 *u8 = (device const uint4 *)(wu + ulong(row) * 2560u);
     float4 ag = 0.f, au = 0.f;
-    for (uint j = lane; j < 640u; j += 128u) {
-        float4 x0 = x4[j], x1 = x4[j+32u], x2 = x4[j+64u], x3 = x4[j+96u];
-        ag = fma(float4(g4[j]), x0, ag);     au = fma(float4(u4[j]), x0, au);
-        ag = fma(float4(g4[j+32u]), x1, ag); au = fma(float4(u4[j+32u]), x1, au);
-        ag = fma(float4(g4[j+64u]), x2, ag); au = fma(float4(u4[j+64u]), x2, au);
-        ag = fma(float4(g4[j+96u]), x3, ag); au = fma(float4(u4[j+96u]), x3, au);
+    // 320 uint4s / 32 lanes = 10 iterations (2x unrolled = 5 steps).
+    for (uint j = lane; j < 320u; j += 64u) {
+        uint j1 = j + 32u;
+        float4 x0a = x4[j*2u], x0b = x4[j*2u+1u];
+        float4 x1a = x4[j1*2u], x1b = x4[j1*2u+1u];
+        uint4 wg0 = g8[j], wg1 = g8[j1], wu0 = u8[j], wu1 = u8[j1];
+        ag = fma(bf4(wg0.xy), x0a, fma(bf4(wg0.zw), x0b, ag));
+        au = fma(bf4(wu0.xy), x0a, fma(bf4(wu0.zw), x0b, au));
+        ag = fma(bf4(wg1.xy), x1a, fma(bf4(wg1.zw), x1b, ag));
+        au = fma(bf4(wu1.xy), x1a, fma(bf4(wu1.zw), x1b, au));
     }
     float g = simd_sum((ag.x + ag.z) + (ag.y + ag.w));
     float u = simd_sum((au.x + au.z) + (au.y + au.w));
@@ -499,7 +478,7 @@ kernel void route(device const float *logits, device uint *ids, device float *p,
     }
 }
 
-// Fused gate + up Q8/Q6 G64 expert projection; reads x[2560] once per (slot, r).
+// Fused gate + up Q8/Q6 G64 expert projection; 128-bit uint4 loads, zero register spill.
 template <uint Bits, typename Scale>
 [[kernel, max_total_threads_per_threadgroup(256)]]
 void expert_up(device const uchar *w, device const Scale *s, device const Scale *b,
@@ -510,23 +489,23 @@ void expert_up(device const uchar *w, device const Scale *s, device const Scale 
     device const float4 *x4 = (device const float4 *)x;
     float ag = 0.f, au = 0.f;
     if constexpr (Bits == 8) {
-        device const uchar4 *wg4 = (device const uchar4 *)(w + row_g * 2560u);
-        device const uchar4 *wu4 = (device const uchar4 *)(w + row_u * 2560u);
-        device const Scale *sg = s + row_g * 40u;
-        device const Scale *bg = b + row_g * 40u;
-        device const Scale *su = s + row_u * 40u;
-        device const Scale *bu = b + row_u * 40u;
-        uint ghalf = lane >> 4;
-        for (uint it = 0u; it < 20u; it += 2u) {
-            uint c0 = it * 32u + lane, c1 = c0 + 32u;
-            float4 x0 = x4[c0], x1 = x4[c1];
-            float xs0 = (x0.x + x0.z) + (x0.y + x0.w);
-            float xs1 = (x1.x + x1.z) + (x1.y + x1.w);
-            uint g0 = it * 2u + ghalf, g1 = g0 + 2u;
-            ag = fma(dot(float4(wg4[c0]), x0), float(sg[g0]), fma(xs0, float(bg[g0]), ag));
-            au = fma(dot(float4(wu4[c0]), x0), float(su[g0]), fma(xs0, float(bu[g0]), au));
-            ag = fma(dot(float4(wg4[c1]), x1), float(sg[g1]), fma(xs1, float(bg[g1]), ag));
-            au = fma(dot(float4(wu4[c1]), x1), float(su[g1]), fma(xs1, float(bu[g1]), au));
+        device const uint4 *wg16 = (device const uint4 *)(w + row_g * 2560u);
+        device const uint4 *wu16 = (device const uint4 *)(w + row_u * 2560u);
+        device const Scale *sg = s + row_g * 40u, *bg = b + row_g * 40u;
+        device const Scale *su = s + row_u * 40u, *bu = b + row_u * 40u;
+        #pragma clang loop unroll(full)
+        for (uint it = 0u; it < 5u; ++it) {
+            uint c = it * 32u + lane;
+            uint g = c >> 2;
+            uint xb = c << 2;
+            float4 xf0 = x4[xb], xf1 = x4[xb+1u], xf2 = x4[xb+2u], xf3 = x4[xb+3u];
+            float4 xs4 = (xf0 + xf1) + (xf2 + xf3);
+            float xsum = (xs4.x + xs4.z) + (xs4.y + xs4.w);
+            uint4 wg = wg16[c], wu = wu16[c];
+            float dg = q8_dot4(wg.x, xf0) + q8_dot4(wg.y, xf1) + q8_dot4(wg.z, xf2) + q8_dot4(wg.w, xf3);
+            float du = q8_dot4(wu.x, xf0) + q8_dot4(wu.y, xf1) + q8_dot4(wu.z, xf2) + q8_dot4(wu.w, xf3);
+            ag = fma(dg, float(sg[g]), fma(xsum, float(bg[g]), ag));
+            au = fma(du, float(su[g]), fma(xsum, float(bu[g]), au));
         }
     } else {
         ulong base_g = row_g * 2560u, base_u = row_u * 2560u;
@@ -557,7 +536,6 @@ void expert_down_combine(device const uchar *w, device const Scale *s, device co
                          device const float *sharedGate, device float *moe,
                          device float *h, device const float *inj, ROW) {
     float acc = 0.f;
-    uint ghalf = lane >> 4;
     for (uint slot = 0u; slot < 10u; ++slot) {
         uint id = ids[slot];
         float p = probs[slot];
@@ -565,16 +543,26 @@ void expert_down_combine(device const uchar *w, device const Scale *s, device co
         ulong erow = ulong(id) * 2560u + row;
         float eacc = 0.f;
         if constexpr (Bits == 8) {
-            device const uchar4 *w4 = (device const uchar4 *)(w + erow * 640u);
+            device const uint4 *w16 = (device const uint4 *)(w + erow * 640u);
             device const Scale *sc = s + erow * 10u;
             device const Scale *bi = b + erow * 10u;
-            #pragma clang loop unroll(full)
-            for (uint it = 0u; it < 5u; ++it) {
-                uint c = it * 32u + lane;
-                float4 xv = x4[c];
-                float xs = (xv.x + xv.z) + (xv.y + xv.w);
-                uint g = it * 2u + ghalf;
-                eacc = fma(dot(float4(w4[c]), xv), float(sc[g]), fma(xs, float(bi[g]), eacc));
+            {
+                uint c = lane, g = c >> 2, xb = c << 2;
+                float4 xf0 = x4[xb], xf1 = x4[xb+1u], xf2 = x4[xb+2u], xf3 = x4[xb+3u];
+                float4 xs4 = (xf0 + xf1) + (xf2 + xf3);
+                float xsum = (xs4.x + xs4.z) + (xs4.y + xs4.w);
+                uint4 wv = w16[c];
+                float d = q8_dot4(wv.x, xf0) + q8_dot4(wv.y, xf1) + q8_dot4(wv.z, xf2) + q8_dot4(wv.w, xf3);
+                eacc = fma(d, float(sc[g]), fma(xsum, float(bi[g]), eacc));
+            }
+            if (lane < 8u) {
+                uint c = 32u + lane, g = c >> 2, xb = c << 2;
+                float4 xf0 = x4[xb], xf1 = x4[xb+1u], xf2 = x4[xb+2u], xf3 = x4[xb+3u];
+                float4 xs4 = (xf0 + xf1) + (xf2 + xf3);
+                float xsum = (xs4.x + xs4.z) + (xs4.y + xs4.w);
+                uint4 wv = w16[c];
+                float d = q8_dot4(wv.x, xf0) + q8_dot4(wv.y, xf1) + q8_dot4(wv.z, xf2) + q8_dot4(wv.w, xf3);
+                eacc = fma(d, float(sc[g]), fma(xsum, float(bi[g]), eacc));
             }
         } else {
             ulong base = erow * 640u;

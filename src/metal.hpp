@@ -3,9 +3,11 @@
 #import <Metal/Metal.h>
 #include <array>
 #include <cstring>
+#include <fcntl.h>
 #include <map>
 #include <stdexcept>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 namespace agnes {
@@ -138,48 +140,84 @@ struct Metal {
     }
 };
 
-// MLX safetensors payloads need not start on Metal's buffer alignment. Copy
-// requested tensors once, not the whole shard and never dequantize on load.
+// Read safetensors headers without mapping all 204 GiB into page cache.
+// GPU tensors stream straight into MTLBuffer via pread + F_NOCACHE; only
+// file-backed views (N-gram table) are mmap'd lazily on demand.
 struct Weights {
-    struct Entry { NSData *file; NSDictionary *desc; size_t base; };
+    struct Entry { std::string path; NSDictionary *desc; size_t base; size_t fileSize; };
     Metal &gpu;
     std::map<std::string, Entry> index;
     std::map<std::string, Buffer> buffers;
+    std::map<std::string, NSData *> mapped;
 
     explicit Weights(Metal &m) : gpu(m) {}
     void add(NSString *path) {
-        NSData *file = [NSData dataWithContentsOfFile:path options:NSDataReadingMappedAlways error:nil];
-        require(file.length >= 8, "Missing or empty shard: "s+path.UTF8String);
-        uint64_t n;
-        memcpy(&n, file.bytes, 8);
-        require(n <= file.length-8 && n <= (64u<<20), "Bad safetensors header");
-        NSData *header = [file subdataWithRange:NSMakeRange(8,n)];
+        std::string p = path.UTF8String;
+        int fd = open(p.c_str(), O_RDONLY);
+        require(fd >= 0, "Missing shard: "s + p);
+        off_t fsz = lseek(fd, 0, SEEK_END);
+        require(fsz >= 8, "Empty shard: "s + p);
+        uint64_t n = 0;
+        require(pread(fd, &n, 8, 0) == 8 && n <= uint64_t(fsz - 8) && n <= (64u << 20), "Bad safetensors header: "s + p);
+        std::vector<char> raw(n);
+        size_t got = 0;
+        while (got < n) {
+            ssize_t r = pread(fd, raw.data() + got, n - got, off_t(8 + got));
+            require(r > 0, "Short header read: "s + p);
+            got += size_t(r);
+        }
+        close(fd);
+        NSData *header = [NSData dataWithBytesNoCopy:raw.data() length:n freeWhenDone:NO];
         NSDictionary *items = [NSJSONSerialization JSONObjectWithData:header options:0 error:nil];
-        require([items isKindOfClass:NSDictionary.class], "Bad safetensors JSON");
+        require([items isKindOfClass:NSDictionary.class], "Bad safetensors JSON: "s + p);
         for (NSString *key in items) {
             if ([key isEqualToString:@"__metadata__"]) continue;
-            require(index.emplace(key.UTF8String,Entry{file,items[key],8+n}).second,"Duplicate tensor");
+            require(index.emplace(key.UTF8String, Entry{p, items[key], 8 + size_t(n), size_t(fsz)}).second, "Duplicate tensor");
         }
     }
-    struct View { const uint8_t *ptr; size_t length; };
-    View view(const std::string &name, NSArray *shape, NSString *type) {
+    struct Span { std::string path; size_t offset; size_t length; };
+    Span locate(const std::string &name, NSArray *shape, NSString *type) {
         require(index.contains(name), "Missing tensor: " + name);
-        const auto &[file,d,base] = index.at(name);
+        const auto &[path, d, base, fsz] = index.at(name);
         require([d[@"dtype"] isEqual:type] && [d[@"shape"] isEqual:shape], "Wrong tensor layout: " + name);
         size_t bytes = [type isEqual:@"I64"] ? 8 : ([type isEqual:@"U32"] ? 4 : 2);
         for (NSNumber *v in shape) bytes *= v.unsignedLongLongValue;
         NSArray *off = d[@"data_offsets"];
         require(off.count == 2, "Missing offsets: " + name);
         size_t lo = [off[0] unsignedLongLongValue], hi = [off[1] unsignedLongLongValue];
-        require(lo <= hi && hi-lo == bytes && hi <= file.length-base, "Invalid extent: " + name);
-        return {static_cast<const uint8_t*>(file.bytes)+base+lo,bytes};
+        require(lo <= hi && hi - lo == bytes && hi <= fsz - base, "Invalid extent: " + name);
+        return {path, base + lo, bytes};
+    }
+    struct View { const uint8_t *ptr; size_t length; };
+    View view(const std::string &name, NSArray *shape, NSString *type) {
+        auto s = locate(name, shape, type);
+        auto it = mapped.find(s.path);
+        if (it == mapped.end()) {
+            NSData *file = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:s.path.c_str()]
+                                                  options:NSDataReadingMappedAlways error:nil];
+            require(file != nil, "Cannot map shard: " + s.path);
+            it = mapped.emplace(s.path, file).first;
+        }
+        return {static_cast<const uint8_t *>(it->second.bytes) + s.offset, s.length};
     }
     Buffer get(const std::string &name, NSArray *shape, NSString *type = @"BF16") {
-        auto data = view(name,shape,type);
-        if (auto it=buffers.find(name); it!=buffers.end()) return it->second;
-        Buffer b = [gpu.device newBufferWithBytes:data.ptr length:data.length options:MTLResourceStorageModeShared];
+        auto s = locate(name, shape, type);
+        if (auto it = buffers.find(name); it != buffers.end()) return it->second;
+        Buffer b = [gpu.device newBufferWithLength:s.length options:MTLResourceStorageModeShared];
         require(b != nil, "Cannot allocate: " + name);
-        buffers.emplace(name,b);
+        int fd = open(s.path.c_str(), O_RDONLY);
+        require(fd >= 0, "Cannot open shard: " + s.path);
+        fcntl(fd, F_NOCACHE, 1);
+        auto *dst = static_cast<uint8_t *>(b.contents);
+        size_t got = 0;
+        while (got < s.length) {
+            size_t chunk = std::min(s.length - got, size_t(64u << 20));
+            ssize_t r = pread(fd, dst + got, chunk, off_t(s.offset + got));
+            require(r > 0, "Short tensor read: " + name);
+            got += size_t(r);
+        }
+        close(fd);
+        buffers.emplace(name, b);
         return b;
     }
 };
