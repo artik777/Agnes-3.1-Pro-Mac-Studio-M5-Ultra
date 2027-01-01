@@ -96,37 +96,52 @@ kernel void route(device const float *logits, device uint *ids, device float *p,
     }
 }
 
-// MLX affine Q6, 4 consecutive values per 24 bits. No unpacked weight buffer.
-template <uint N, uint M>
-inline float q6dot(device const uchar *packed, device const bfloat *scales,
+// MLX affine G64. Q8 uses aligned byte vectors, Q6 packs four values into 24 bits.
+template <uint N, uint M, uint Bits>
+inline float qdot(device const uchar *packed, device const bfloat *scales,
                    device const bfloat *bias, device const float *x,
                    uint expert, uint r, uint lane) {
     uint base = (expert * M + r) * N;
     float acc = 0;
     for (uint col=4*lane; col<N; col+=128) {
-        uint off = ((base+col)/4)*3;
-        uint v = uint(packed[off]) | (uint(packed[off+1])<<8) | (uint(packed[off+2])<<16);
+        float4 w;
+        if constexpr (Bits == 8) {
+            w = float4(((device const uchar4 *)packed)[(base+col)/4]);
+        } else {
+            uint off = ((base+col)/4)*3;
+            uint v = uint(packed[off]) | (uint(packed[off+1])<<8) | (uint(packed[off+2])<<16);
+            w = float4(uint4(v,v>>6,v>>12,v>>18) & 63u);
+        }
         uint group = (base+col)/64;
-        float4 w = float4(uint4(v,v>>6,v>>12,v>>18) & 63u);
         acc += dot(w * float(scales[group]) + float(bias[group]), ((device const float4 *)x)[col/4]);
     }
     return simd_sum(acc);
 }
 
+template <uint Bits>
 kernel void expert_up(device const uchar *w, device const bfloat *s, device const bfloat *b,
                       device const uint *ids, device const float *x, device float *out, ROW) {
     uint id = ids[row/640], r = row%640;
-    float gate = q6dot<2560,1280>(w,s,b,x,id,r,lane);
-    float up = q6dot<2560,1280>(w,s,b,x,id,r+640,lane);
+    float gate = qdot<2560,1280,Bits>(w,s,b,x,id,r,lane);
+    float up = qdot<2560,1280,Bits>(w,s,b,x,id,r+640,lane);
     if (!lane) out[row] = silu(gate)*up;
 }
 
+template <uint Bits>
 kernel void expert_down(device const uchar *w, device const bfloat *s, device const bfloat *b,
                         device const uint *ids, device const float *x, device float *out, ROW) {
     uint slot = row/2560;
-    float v = q6dot<640,2560>(w,s,b,x+slot*640,ids[slot],row%2560,lane);
+    float v = qdot<640,2560,Bits>(w,s,b,x+slot*640,ids[slot],row%2560,lane);
     if (!lane) out[row] = v;
 }
+
+#define SPECIALIZE(F, B) template [[host_name(#F #B)]] kernel void F<B>( \
+    device const uchar *, device const bfloat *, device const bfloat *,   \
+    device const uint *, device const float *, device float *, uint, uint);
+SPECIALIZE(expert_up, 6)
+SPECIALIZE(expert_down, 6)
+SPECIALIZE(expert_up, 8)
+SPECIALIZE(expert_down, 8)
 
 kernel void swiglu(device float *x, device const float *up, IDX) { x[i] = silu(x[i])*up[i]; }
 

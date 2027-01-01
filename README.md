@@ -13,13 +13,14 @@ python3 pack.py --build --layer-zero  # only shards 34, 35, 36
 make -j8
 make check                     # six sequential IDs, including repeated token 42
 make bench                     # 100 warm layer-0 steps; GPU time only
+make nax                       # Metal 4 INT8 gate/up microbench, E8 archive
 ```
 
-`shaders/decode.metal` implements four-stream hyper-connections, BF16 projections, four-tap causal convolution, recurrent gated delta attention (16 Q/K heads, 48 value heads, FP32 state), top-10 of 512 routing, packed affine Q6 SwiGLU experts, and gated shared expert. Each step reads a real token embedding. The two persistent buffers are the convolution history and transposed `[48,V,K]` recurrent state. Only the ten selected routed experts are evaluated. There is no full-size BF16 expert expansion at runtime.
+`shaders/decode.metal` implements four-stream hyper-connections, BF16 projections, four-tap causal convolution, recurrent gated delta attention (16 Q/K heads, 48 value heads, FP32 state), top-10 of 512 routing, packed affine Q8 (optional Q6) SwiGLU experts, and gated shared expert. Each step reads a real token embedding. The two persistent buffers are the convolution history and transposed `[48,V,K]` recurrent state. Only the ten selected routed experts are evaluated. There is no full-size BF16 expert expansion at runtime.
 
-`tests/compare.py` checks attention output, ordered router IDs, normalized probabilities, MoE output and final residual against a separate FP32 calculation with the **same quantized weights**. First M5 Ultra run: 6/6 exact ordered routing matches, maximum final residual relative L2 5.29e-7. This checks implementation parity, not quality against original BF16 or end-to-end throughput.
+`tests/compare.py` checks attention output, ordered router IDs, normalized probabilities, MoE output and final residual against a separate FP32 calculation with the **same quantized weights**. M5 Ultra E8 run: 6/6 exact ordered routing matches, maximum final residual relative L2 5.33e-7. This checks implementation parity, not quality against original BF16 or end-to-end throughput.
 
-## E6-N8 initial weights
+## E8-N8 weights
 
 Source: [Blackfrost-Research/Agnes-3.1-Pro-DERISKED](https://huggingface.co/Blackfrost-Research/Agnes-3.1-Pro-DERISKED/tree/37995d60ea48f31300f43421542dd8cf62be0f58). `config.json`, `model.safetensors.index.json`, `SHA256SUMS` and `MODEL-LICENSE` are from that revision. `SHA256SUMS` applies to upstream sources, **not** to packed files. No weights are committed.
 
@@ -29,15 +30,31 @@ HF_HUB_DISABLE_PROGRESS_BARS=1 HF_HUB_DOWNLOAD_TIMEOUT=120 \
   caffeinate -i python3 -u pack.py --build --jobs 8 2>&1 | tee build/hf-pack.log
 ```
 
-Full build: ~396 GB of input, estimated 171.47 GiB output; allow another 55 GiB for staging. The Hugging Face client uses the signed-in account and up to eight concurrent file downloads. Each input is SHA-256 checked, converted and removed independently; a single process owns the output lock. Restart the same command after interruption. Existing outputs are checked for tensor keys and packed geometry, not content hashes. Use a fresh output directory for a different recipe. The `archive.json` manifest is written after all 139 shards complete.
+Full build: ~396 GB of input, estimated 204.28 GiB output; allow another 55 GiB for staging. The Hugging Face client uses the signed-in account and up to eight concurrent file downloads. Each input is SHA-256 checked, converted and removed independently; a single process owns the output lock. Restart the same command after interruption. Existing outputs are checked for tensor keys and packed geometry, not content hashes. Use a fresh output directory for a different recipe. The `archive.json` manifest is written after all 139 shards complete.
 
 | Weight family | Initial policy |
 | --- | --- |
-| Routed gate/up and down | MLX affine 6-bit, group 64 |
+| Routed gate/up and down | MLX affine 8-bit, group 64 |
 | N-gram embedding table | MLX affine 8-bit, group 32 |
 | All other weights and buffers | Keep original dtype |
 
 No Hessian calibration, GPTQ or RHT. Packed keys contain U32 words and sibling `.scales` and `.biases` tensors. This is a custom archive, not an `mlx-lm` checkpoint or Glimmer MGQ file. `probe.py` is an optional small HTTP Range smoke test of three matrices, not the full downloader.
+
+`--expert-bits 6` selects the smaller experimental archive (171.47 GiB) in a separate directory. For that archive run `make check WEIGHTS=mlx-e6-n8-37995d60`. The default is 8 bits.
+
+## INT8 NAX measurements (isolated expert, not end-to-end)
+
+`make nax` uses real L0 expert 0 gate/up weights, deterministic synthetic inputs and a zero row. K=2560, N=1280, M rows **assigned to this one expert**, not prompt length. Each tile variant is checked at 96 output positions against scalar code. GPU time is the median of seven groups of dispatches; two operations per MAC. Representative M5 Ultra results:
+
+| Path | M=4096 median TOPS | M=64 median TOPS |
+| --- | ---: | ---: |
+| Raw INT8 to INT32, no scales, no A8 pack | 223.88 (64x128) | 16.41 (64x64) |
+| G64 affine W8A8 incl. A8 pack and corrections | 33.50 (32x32) | 6.68 (32x32) |
+| Experimental per-row W8A8 incl. A8 pack and scales | 157.44 (64x64) | 18.65 (16x64) |
+
+Best raw sample 224.84 TOPS. `shaders/prefill.metal` is a standalone projection experiment; these numbers exclude offline weight preparation, routing, down projection and all other layers. `row8` repacks from G64 with extra rounding. It is not enabled for decode or used to build the archive.
+
+To assess quantization separately, pass a directory containing **original** BF16 shards 35 and 36 to `python3 tests/compare.py mlx-e8-n8-37995d60 /path/to/bf16`. On six real token embeddings, mean relative L2 of the layer-0 routed branch vs BF16 weights with FP32 arithmetic: E6 G64 2.2710%, E8 G64 0.7172%, E8 G32 0.6326%. Simulating A8 on both projections: G64 affine 1.2377%, per-row 2.3836%. These are local errors, not percentages of model quality. E8 G64 with FP32 activations stays the decode baseline.
 
 ## Remaining work
 

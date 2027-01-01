@@ -1,5 +1,6 @@
 """Independent layer-0 reference, using the same quantized checkpoint, not a BF16 quality score."""
 from pathlib import Path
+from time import perf_counter
 import subprocess
 import sys
 import mlx.core as mx
@@ -36,11 +37,64 @@ def hyper(h,p):
     return (n*mix).mean(0), inject[:,None]
 
 
+def unpack(q,s,b,bits,group):
+    return np.asarray(mx.dequantize(q,s.astype(mx.float32),b.astype(mx.float32),
+                                    bits=bits,group_size=group))
+
+
 def expert(name,idx):
     key = 'mlp.experts.'+name
-    w = mx.dequantize(layer[key][idx],layer[key+'.scales'][idx].astype(mx.float32),
-                      layer[key+'.biases'][idx].astype(mx.float32), bits=6,group_size=64)
-    return np.asarray(w)
+    bits = layer[key].shape[-1]*32//(2560 if name=='gate_up_proj' else 640)
+    return unpack(layer[key][idx],layer[key+'.scales'][idx],layer[key+'.biases'][idx],bits,64)
+
+
+# Optional quality sweep against raw BF16. Compute the routed branch before
+# adding the shared expert or residual, which could hide quantization drift.
+inputs = []
+
+def sweep(raw):
+    matrices = []
+    for i,proj in [(35,'gate_up_proj'),(36,'down_proj')]:
+        data = mx.load(str(raw/f'model-{i:05d}-of-00139.safetensors'))
+        matrices.append(data['model.language_model.layers.0.mlp.experts.'+proj])
+    mx.eval(matrices)
+    def symmetric(t, group):
+        rows = t.reshape(-1,group)
+        scales = np.maximum(np.max(np.abs(rows),axis=1,keepdims=True)/127,1e-20)
+        return (np.clip(np.rint(rows/scales),-127,127)*scales).reshape(t.shape)
+
+    modes = [(16,0,'fp32'),(6,64,'fp32'),(6,32,'fp32'),(8,64,'fp32'),(8,32,'fp32'),
+             (8,64,'affine8'),(8,64,'row8')]
+    for bits,group,mode in modes:
+        t = perf_counter()
+        packed = [mx.quantize(w, bits=bits,group_size=group) for w in matrices] if group else []
+        if packed:
+            mx.eval(packed)
+        elapsed = perf_counter()-t
+        def activate(x):
+            if mode=='fp32':
+                return x
+            return symmetric(x,64 if mode=='affine8' else x.size)
+        def get(j,idx):
+            if not group:
+                return np.asarray(matrices[j][idx].astype(mx.float32))
+            q,s,b = packed[j]
+            w = unpack(q[idx],s[idx],b[idx],bits,group)
+            return symmetric(w,w.shape[-1]) if mode=='row8' else w
+        ys = []
+        for x,ids,probs in inputs:
+            y = np.zeros_like(x)
+            xq = activate(x)
+            for i,p in zip(ids,probs):
+                g,u = np.split(get(0,int(i)) @ xq,2)
+                y += p*(get(1,int(i)) @ activate(silu(g)*u))
+            ys.append(y)
+        ys = np.stack(ys)
+        if not group:
+            baseline = ys
+            continue
+        drift = np.linalg.norm(ys-baseline,axis=1)/np.linalg.norm(baseline,axis=1)
+        print(f'E{bits} G{group} {mode}: L0 weight pack only {elapsed:.3f}s, routed relL2 mean={drift.mean():.4%} max={drift.max():.4%}')
 
 
 history = np.zeros((10240,4),np.float32)
@@ -72,6 +126,7 @@ def reference(token):
     ids = np.argsort(-logits,kind='stable')[:10]
     probs = np.exp(logits[ids]-logits.max())
     probs /= probs.sum()
+    inputs.append((x,ids,probs))
     shared = silu(f['mlp.shared_expert.gate_proj.weight'] @ x)*(f['mlp.shared_expert.up_proj.weight'] @ x)
     moe = (f['mlp.shared_expert.down_proj.weight'] @ shared)*sigmoid(f['mlp.shared_expert_gate.weight'] @ x)
     for i,p in zip(ids,probs):
@@ -94,3 +149,6 @@ with open('build/layer0.bin','rb') as trace:
                 errors[name] = f'{err:.2e}'
         print(t,'top10 match, relative L2:',errors)
     assert not trace.read(1)
+
+if len(sys.argv) == 3:
+    sweep(Path(sys.argv[2]))

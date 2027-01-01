@@ -1,4 +1,4 @@
-"""Streaming E6-N8 RTN packer. MLX is used offline only."""
+"""Streaming E8-N8 / E6-N8 RTN packer. MLX is used offline only."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 import fcntl
@@ -15,12 +15,13 @@ ROOT = Path(__file__).resolve().parent
 REV = '37995d60ea48f31300f43421542dd8cf62be0f58'
 REPO = 'Blackfrost-Research/Agnes-3.1-Pro-DERISKED'
 URL = f'https://huggingface.co/{REPO}/resolve/{REV}/'
-OUT = ROOT / ('mlx-e6-n8-' + REV[:8])
+EXPERT_BITS = 8
+OUT = ROOT / ('mlx-e8-n8-' + REV[:8])
 
 
 def policy(key):
     if '.mlp.experts.' in key:
-        return 6, 64
+        return EXPERT_BITS, 64
     if '.ngram_embedding.shard_' in key:
         return 8, 32
     return None
@@ -52,7 +53,7 @@ def validate(path, keys):
         if not policy(k):
             continue
         bits, group = policy(k)
-        shape = (2500012,160) if bits == 8 else (
+        shape = (2500012,160) if '.ngram_embedding.' in k else (
             (512,1280,2560) if k.endswith('gate_up_proj') else (512,2560,640))
         for suffix, width, dtype in [('', shape[-1]*bits//32, mx.uint32),
                                      ('.scales', shape[-1]//group, mx.bfloat16),
@@ -130,19 +131,23 @@ def build(files, hashes, jobs):
 
 
 def main():
+    global EXPERT_BITS, OUT
     parser = argparse.ArgumentParser()
+    parser.add_argument('--expert-bits', type=int, choices=(6,8), default=8)
     parser.add_argument('--build', action='store_true')
     parser.add_argument('--layer-zero', action='store_true', help='only pack shards needed by decoder layer 0')
     parser.add_argument('--jobs', type=int, choices=range(1,9), default=8)
     args = parser.parse_args()
+    EXPERT_BITS = args.expert_bits
+    OUT = ROOT / f'mlx-e{EXPERT_BITS}-n8-{REV[:8]}'
     index = json.loads((ROOT/'model.safetensors.index.json').read_text())
     weights = index['weight_map']
     specs = {k: policy(k) for k in weights if policy(k)}
     experts = 56*512*3*640*2560
     ngram = 128*2500012*160
-    size = index['metadata']['total_size'] - experts*(2-6/8-4/64) - ngram*(2-1-4/32)
+    size = index['metadata']['total_size'] - experts*(2-EXPERT_BITS/8-4/64) - ngram*(2-1-4/32)
     names = sorted(set(weights.values()))
-    print(f'{len(names)} shards, {len(specs)} quantized tensors, estimated {size/2**30:.2f} GiB', flush=True)
+    print(f'E{EXPERT_BITS}-N8: {len(names)} shards, {len(specs)} quantized tensors, estimated {size/2**30:.2f} GiB', flush=True)
     if not args.build:
         return
     hashes = {p.removeprefix('./'): h for h,p in (line.split(maxsplit=1) for line in (ROOT/'SHA256SUMS').read_text().splitlines() if line.strip())}

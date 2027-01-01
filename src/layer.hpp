@@ -55,12 +55,14 @@ struct DeltaLayer {
     void routed(Encoder e, bool down) {
         std::string p = prefix+"mlp.experts."+(down ? "down_proj" : "gate_up_proj");
         unsigned rows = down ? 2560 : 1280, width = down ? 640 : 2560;
-        auto w = weights.get(p,@[@512,@(rows),@(width*6/32)],@"U32");
+        auto desc = weights.index.at(p).desc;
+        unsigned bits = [desc[@"shape"] isEqual:@[@512,@(rows),@(width/4)]] ? 8 : 6;
+        auto w = weights.get(p,@[@512,@(rows),@(width*bits/32)],@"U32");
         NSArray *shape = @[@512,@(rows),@(width/64)];
         auto s = weights.get(p+".scales",shape);
         auto bias = weights.get(p+".biases",shape);
-        if (down) gpu.run(e,"expert_down",25600,{w,s,bias,ids,mid,experts});
-        else gpu.run(e,"expert_up",6400,{w,s,bias,ids,x,mid});
+        if (down) gpu.run(e,bits == 8 ? "expert_down8" : "expert_down6",25600,{w,s,bias,ids,mid,experts});
+        else gpu.run(e,bits == 8 ? "expert_up8" : "expert_up6",6400,{w,s,bias,ids,x,mid});
     }
     void feedForward(Encoder e) {
         linear(e,"mlp.gate",x,logits);

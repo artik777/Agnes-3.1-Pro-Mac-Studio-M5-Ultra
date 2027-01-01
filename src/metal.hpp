@@ -23,12 +23,11 @@ struct Metal {
     id<MTLLibrary> library;
     std::map<std::string, Pipeline> pipelines;
 
-    Metal() {
+    explicit Metal(NSString *shader = @"shaders/decode.metal") {
         require(queue != nil, "Metal device unavailable");
         NSError *err = nil;
-        NSString *source = [NSString stringWithContentsOfFile:@"shaders/decode.metal"
-                                encoding:NSUTF8StringEncoding error:&err];
-        require(source != nil, "Run from repository root (shaders/decode.metal)");
+        NSString *source = [NSString stringWithContentsOfFile:shader encoding:NSUTF8StringEncoding error:&err];
+        require(source != nil, "Missing shader: "s+shader.UTF8String);
         MTLCompileOptions *opts = [MTLCompileOptions new];
         opts.languageVersion = MTLLanguageVersion4_0;
         opts.mathMode = MTLMathModeSafe;
